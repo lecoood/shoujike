@@ -379,8 +379,14 @@ function renderSelectedArtwork() {
 async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
   if (!artworkId) return;
   try {
-    state.selectedArtwork = state.artworks.find((artwork) => artwork.artwork_id === artworkId)
+    let artwork = state.artworks.find((item) => item.artwork_id === artworkId)
       || await api(`/api/artworks/${encodeURIComponent(artworkId)}`);
+    if (artwork.preview_renderer_version !== state.template?.renderer_version) {
+      setMessage("design-message", "正在用新的主体安全规则更新这张作品的画布和 8 张预览，不会重新调用模型…");
+      artwork = await api(`/api/artworks/${encodeURIComponent(artworkId)}/previews`, { method: "POST", body: "{}" });
+      state.artworks = state.artworks.map((item) => item.artwork_id === artwork.artwork_id ? artwork : item);
+    }
+    state.selectedArtwork = artwork;
     renderSelectedArtwork();
     if (restorePrompt) {
       $("prompt").value = state.selectedArtwork.prompt;

@@ -29,6 +29,8 @@ PRINT_HEIGHT = 3289
 PRINT_DPI = 500
 COMPOSITION_WIDTH = 1132
 COMPOSITION_HEIGHT = 2264
+ARTWORK_AUTOFIT_SCALE = 0.8
+RENDERER_VERSION = "subject-fit-2"
 MOCKUP_WIDTH = 1575
 MOCKUP_HEIGHT = 3150
 TEMPLATE_REFERENCE = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
@@ -39,9 +41,10 @@ AUTO_PALETTE_GUIDANCE = (
     "明确区分背景、主体和点缀色，并保持适合手机壳印花的色彩层次。"
 )
 CAMERA_SAFE_COMPOSITION_GUIDANCE = (
-    "构图参考画布 1132 × 2264 px（1:2）。主体完整外轮廓必须位于厂家紫色打印区内，避开摄像头开孔、壳边和圆角，并留出间距。"
-    "主要主体放在画布高度约 60%–75% 处。顶部 35% 只放背景、纹理和非关键装饰。"
-    "背景与纹理可铺满画布并延伸至边缘，不留白；不得为铺满而裁切主体。若原始描述明确要求主体位于上方，则优先遵循该要求，但主体仍须完整留在紫色打印区并避开摄像头开孔。"
+    "构图参考画布 1132 × 2264 px（1:2）。主要主体完整外轮廓必须位于黄色内侧安全线以内，宽度不超过画布 70%，高度不超过画布 35%；"
+    "主体中心安排在画布高度约 60%–75% 处，避开摄像头开孔、壳边和圆角。"
+    "顶部 35% 只放背景、纹理和非关键装饰。背景与纹理可铺满画布并延伸至边缘，不留白；不得为铺满而裁切主体。"
+    "即使原始描述要求大特写或主体位于上方，也必须遵守黄色安全线与主体尺寸上限。"
 )
 SCENE_NAMES = [
     "正面酒红手持", "花瓶侧握", "黑壳斜握", "象牙白平铺",
@@ -149,6 +152,40 @@ def fit_without_cropping(source: Image.Image, size: tuple[int, int]) -> Image.Im
     return Image.fromarray(extended, "RGBA")
 
 
+def mirror_extend_to_canvas(
+    source: Image.Image,
+    size: tuple[int, int],
+    x_offset: int = 0,
+    y_offset: int = 0,
+) -> Image.Image:
+    source = source.convert("RGBA")
+    left = (size[0] - source.width) // 2 + x_offset
+    top = (size[1] - source.height) // 2 + y_offset
+    crop_left = max(0, -left)
+    crop_top = max(0, -top)
+    crop_right = min(source.width, size[0] - left)
+    crop_bottom = min(source.height, size[1] - top)
+    if crop_right <= crop_left or crop_bottom <= crop_top:
+        return Image.new("RGBA", size, (0, 0, 0, 0))
+
+    visible = source.crop((crop_left, crop_top, crop_right, crop_bottom))
+    target_left = max(0, left)
+    target_top = max(0, top)
+    target_right = size[0] - target_left - visible.width
+    target_bottom = size[1] - target_top - visible.height
+    pixels = np.asarray(visible)
+    border_mode = cv2.BORDER_REFLECT_101 if min(visible.size) > 1 else cv2.BORDER_REPLICATE
+    extended = cv2.copyMakeBorder(
+        pixels,
+        target_top,
+        target_bottom,
+        target_left,
+        target_right,
+        border_mode,
+    )
+    return Image.fromarray(extended, "RGBA")
+
+
 def build_template_overlay() -> Image.Image:
     if not TEMPLATE_REFERENCE.is_file():
         raise FileNotFoundError(f"厂家参考线文件不存在：{TEMPLATE_REFERENCE.name}")
@@ -218,8 +255,9 @@ def fit_print_canvas(source: Image.Image, artwork: Artwork) -> Image.Image:
     if not artwork.visible:
         return canvas
     source = ImageOps.exif_transpose(source).convert("RGBA")
-    width = max(1, round(PRINT_WIDTH * artwork.scale / 100))
-    height = max(1, round(PRINT_HEIGHT * artwork.scale / 100))
+    effective_scale = artwork.scale / 100 * ARTWORK_AUTOFIT_SCALE
+    width = max(1, round(PRINT_WIDTH * effective_scale))
+    height = max(1, round(PRINT_HEIGHT * effective_scale))
     if artwork.placement == "满版":
         fitted = fit_without_cropping(source, (width, height))
     else:
@@ -228,16 +266,12 @@ def fit_print_canvas(source: Image.Image, artwork: Artwork) -> Image.Image:
     fitted = fitted.rotate(-artwork.rotation, resample=Image.Resampling.BICUBIC, expand=True)
     alpha = fitted.getchannel("A").point(lambda value: round(value * artwork.opacity / 100))
     fitted.putalpha(alpha)
-    left = (PRINT_WIDTH - fitted.width) // 2 + artwork.x_offset
-    top = (PRINT_HEIGHT - fitted.height) // 2 + artwork.y_offset
-    crop_left = max(0, -left)
-    crop_top = max(0, -top)
-    crop_right = min(fitted.width, PRINT_WIDTH - left)
-    crop_bottom = min(fitted.height, PRINT_HEIGHT - top)
-    if crop_right > crop_left and crop_bottom > crop_top:
-        visible = fitted.crop((crop_left, crop_top, crop_right, crop_bottom))
-        canvas.alpha_composite(visible, (left + crop_left, top + crop_top))
-    return canvas
+    return mirror_extend_to_canvas(
+        fitted,
+        (PRINT_WIDTH, PRINT_HEIGHT),
+        artwork.x_offset,
+        artwork.y_offset,
+    )
 
 
 def load_calibrations() -> list[dict[str, Any]]:

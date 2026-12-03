@@ -459,7 +459,7 @@ class MainWindow(QMainWindow):
         self.reuse_button = QPushButton("用已保存图案重新生成 8 张预览")
         self.reuse_button.clicked.connect(self.render_previews)
         layout.addWidget(self.reuse_button)
-        note = QLabel("构图参考画布为 1132 × 2264 px。主体完整轮廓应落在紫色打印区内并避开顶部 35% 摄像头区；背景可以铺满画布。打印区边界按厂家参考图估算。生产 TIFF 仍为 1618 × 3289 px / 500 DPI。")
+        note = QLabel("构图参考画布为 1132 × 2264 px。主要主体上限为画布宽 70%、高 35%，应留在黄色安全线内并避开摄像头区。整张图自动缩至 80%，镜像延展边缘背景。安全线按厂家参考图估算。生产 TIFF 仍为 1618 × 3289 px / 500 DPI。")
         note.setObjectName("muted")
         note.setWordWrap(True)
         layout.addWidget(note)

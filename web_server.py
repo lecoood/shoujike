@@ -49,6 +49,7 @@ from workbench_core import (
     USER_DIR,
     Artwork,
     ModelProfile,
+    RENDERER_VERSION,
     build_image_prompt,
     build_template_overlay,
     ensure_scenes,
@@ -257,12 +258,32 @@ def _load_artwork(artwork_id: str) -> Artwork:
     return artwork
 
 
+def _preview_renderer_version_path(artwork_id: str) -> Path:
+    return _artwork_folder(artwork_id) / "previews" / "renderer_version.txt"
+
+
+def _read_preview_renderer_version(artwork_id: str) -> str:
+    try:
+        return _preview_renderer_version_path(artwork_id).read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+
+
+def _write_preview_renderer_version(artwork_id: str) -> None:
+    path = _preview_renderer_version_path(artwork_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".txt.tmp")
+    temporary.write_text(RENDERER_VERSION, encoding="ascii")
+    temporary.replace(path)
+
+
 def _public_artwork(artwork: Artwork) -> dict[str, Any]:
     value = asdict(artwork)
     image_stat = Path(artwork.image_path).stat()
     image_version = f"{image_stat.st_mtime_ns:x}-{image_stat.st_size:x}"
     value["image_url"] = f"/api/artworks/{artwork.artwork_id}/image?v={image_version}"
     value["print_preview_version"] = _print_preview_version(artwork)
+    value["preview_renderer_version"] = _read_preview_renderer_version(artwork.artwork_id)
     value.pop("image_path", None)
     preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
     previews = []
@@ -287,6 +308,7 @@ def _public_artwork(artwork: Artwork) -> dict[str, Any]:
 def _print_preview_version(artwork: Artwork) -> str:
     source_stat = Path(artwork.image_path).stat()
     signature = (
+        RENDERER_VERSION,
         source_stat.st_mtime_ns,
         source_stat.st_size,
         artwork.scale,
@@ -337,6 +359,24 @@ def _scene_file_version(path: Path) -> str:
     return f"{file_stat.st_mtime_ns:x}-{file_stat.st_size:x}"
 
 
+def _ensure_artwork_previews_current(artwork: Artwork, force: bool = False) -> list[Path]:
+    with _print_preview_lock(artwork.artwork_id):
+        preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
+        preview_paths = [preview_dir / f"scene_{index:02d}.png" for index in range(1, 9)]
+        previews_are_current = (
+            _read_preview_renderer_version(artwork.artwork_id) == RENDERER_VERSION
+            and all(path.is_file() for path in preview_paths)
+        )
+        if not force and previews_are_current:
+            return preview_paths
+        rendered = [
+            _render_artwork_scene_unlocked(artwork, index)
+            for index in range(1, 9)
+        ]
+        _write_preview_renderer_version(artwork.artwork_id)
+        return rendered
+
+
 def _all_artworks() -> list[Artwork]:
     artworks = []
     for folder in PROJECT_DIR.iterdir():
@@ -364,6 +404,11 @@ def _save_artwork(artwork: Artwork) -> None:
 
 
 def _render_artwork_scene(artwork: Artwork, index: int) -> Path:
+    with _print_preview_lock(artwork.artwork_id):
+        return _render_artwork_scene_unlocked(artwork, index)
+
+
+def _render_artwork_scene_unlocked(artwork: Artwork, index: int) -> Path:
     scenes = ensure_scenes()
     calibrations = load_calibrations()
     if len(scenes) != 8 or len(calibrations) != 8:
@@ -381,7 +426,7 @@ def _render_artwork_scene(artwork: Artwork, index: int) -> Path:
 
 
 def _render_missing_previews(artwork: Artwork) -> list[Path]:
-    return [_render_artwork_scene(artwork, index) for index in range(1, 9)]
+    return _ensure_artwork_previews_current(artwork, force=True)
 
 
 def _update_job(job_id: str, **values: Any) -> None:
@@ -431,6 +476,9 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
                 message=f"场景预览 {index}/8 已处理。",
                 preview_errors=preview_errors,
             )
+        if not preview_errors:
+            with _print_preview_lock(artwork_id):
+                _write_preview_renderer_version(artwork_id)
         _update_job(
             job_id,
             status="succeeded",
@@ -560,6 +608,7 @@ def templates():
         "dpi": PRINT_DPI,
         "composition_canvas": {"width_px": 1132, "height_px": 2264, "aspect_ratio": "1:2"},
         "printable_area": {"source": "vendor-reference-estimate", "mask_available": True},
+        "renderer_version": RENDERER_VERSION,
         "source_psd": ASSET_PSD.name,
         "scenes": [
             {
@@ -633,7 +682,12 @@ def list_artworks():
 
 @app.get("/api/artworks/{artwork_id}")
 def get_artwork(artwork_id: str):
-    return _public_artwork(_load_artwork(artwork_id))
+    artwork = _load_artwork(artwork_id)
+    try:
+        _ensure_artwork_previews_current(artwork)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _public_artwork(artwork)
 
 
 @app.get("/api/artworks/{artwork_id}/image")
@@ -749,6 +803,7 @@ def render_all_previews(artwork_id: str):
 def render_one_preview(artwork_id: str, index: int):
     artwork = _load_artwork(artwork_id)
     try:
+        _ensure_artwork_previews_current(artwork)
         output_path = _render_artwork_scene(artwork, index)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -759,9 +814,13 @@ def render_one_preview(artwork_id: str, index: int):
 
 @app.get("/api/artworks/{artwork_id}/previews/{index}.png")
 def preview_image(artwork_id: str, index: int):
-    _load_artwork(artwork_id)
+    artwork = _load_artwork(artwork_id)
     if index < 1 or index > 8:
         raise HTTPException(status_code=404, detail="场景不存在。")
+    try:
+        _ensure_artwork_previews_current(artwork)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     image_path = _artwork_folder(artwork_id) / "previews" / f"scene_{index:02d}.png"
     if not image_path.is_file():
         raise HTTPException(status_code=404, detail="这张场景预览尚未生成。")
@@ -776,10 +835,8 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
     product_id = safe_name(product_id_value)
     export_folder = EXPORT_DIR / product_id
     export_folder.mkdir(parents=True, exist_ok=True)
+    _ensure_artwork_previews_current(artwork)
     preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
-    missing = [index for index in range(1, 9) if not (preview_dir / f"scene_{index:02d}.png").is_file()]
-    for index in missing:
-        _render_artwork_scene(artwork, index)
     production_path = export_folder / f"{product_id}_print.tif"
     with Image.open(artwork.image_path) as source:
         production = fit_print_canvas(source, artwork)

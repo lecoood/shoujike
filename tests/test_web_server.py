@@ -116,6 +116,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual((template["width_px"], template["height_px"], template["dpi"]), (1618, 3289, 500))
         self.assertEqual(template["composition_canvas"], {"width_px": 1132, "height_px": 2264, "aspect_ratio": "1:2"})
         self.assertEqual(template["printable_area"]["source"], "vendor-reference-estimate")
+        self.assertEqual(template["renderer_version"], web_server.RENDERER_VERSION)
         with Image.open(io.BytesIO(self.request("GET", "/api/template/overlay.png").content)) as overlay:
             self.assertEqual(overlay.size, (1618, 3289))
             self.assertEqual(overlay.mode, "RGBA")
@@ -138,11 +139,12 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         prompt = response.json()["prompt"]
         self.assertTrue(prompt.startswith("主体放在画面上方\n"))
         self.assertIn("1132 × 2264 px", prompt)
-        self.assertIn("完整外轮廓必须位于厂家紫色打印区内", prompt)
+        self.assertIn("完整外轮廓必须位于黄色内侧安全线以内", prompt)
+        self.assertIn("宽度不超过画布 70%，高度不超过画布 35%", prompt)
         self.assertIn("顶部 35% 只放背景、纹理和非关键装饰", prompt)
         self.assertIn("不得为铺满而裁切主体", prompt)
         self.assertIn("背景与纹理可铺满画布并延伸至边缘", prompt)
-        self.assertIn("若原始描述明确要求主体位于上方，则优先遵循", prompt)
+        self.assertIn("即使原始描述要求大特写或主体位于上方", prompt)
         self.assertTrue(prompt.endswith("当前模型：seedream-image-v5.0-pro"))
 
         invalid = self.request("POST", "/api/prompt-preview", json={"prompt": ""})
@@ -239,8 +241,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         generate.assert_called_once()
         self.assertIn("配色策略", generate.call_args.args[4])
         self.assertIn("自动搭配协调配色", generate.call_args.args[4])
-        self.assertIn("完整外轮廓必须位于厂家紫色打印区内", generate.call_args.args[4])
-        self.assertIn("主要主体放在画布高度约 60%–75% 处", generate.call_args.args[4])
+        self.assertIn("完整外轮廓必须位于黄色内侧安全线以内", generate.call_args.args[4])
+        self.assertIn("主体中心安排在画布高度约 60%–75% 处", generate.call_args.args[4])
         self.assertIn("背景与纹理可铺满画布并延伸至边缘", generate.call_args.args[4])
         artwork_id = job["artwork_id"]
         artworks = self.request("GET", "/api/artworks").json()
@@ -248,6 +250,16 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(artworks[0]["artwork_id"], artwork_id)
         self.assertEqual(artworks[0]["palette"], [])
         self.assertTrue(all(scene["ready"] for scene in artworks[0]["previews"]))
+        self.assertEqual(artworks[0]["preview_renderer_version"], web_server.RENDERER_VERSION)
+        stale_preview_path = web_server._artwork_folder(artwork_id) / "previews" / "scene_01.png"
+        previous_preview_mtime = stale_preview_path.stat().st_mtime_ns
+        web_server._preview_renderer_version_path(artwork_id).write_text("old-renderer", encoding="ascii")
+        migrated = self.request("GET", f"/api/artworks/{artwork_id}").json()
+        self.assertEqual(migrated["preview_renderer_version"], web_server.RENDERER_VERSION)
+        self.assertGreater(stale_preview_path.stat().st_mtime_ns, previous_preview_mtime)
+        self.assertTrue(all(scene["ready"] for scene in migrated["previews"]))
+        self.assertEqual(len(web_server._all_artworks()), 1)
+        generate.assert_called_once()
         self.assertIn("?v=", artworks[0]["image_url"])
         self.assertTrue(all("?v=" in scene["url"] for scene in artworks[0]["previews"]))
         first_print = self.request(

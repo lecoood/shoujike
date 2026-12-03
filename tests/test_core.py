@@ -15,13 +15,14 @@ class PrintWorkflowTests(unittest.TestCase):
         default_prompt = app.build_image_prompt("一只白色猫咪", "平面插画", "满版")
         self.assertIn("1132 × 2264 px", default_prompt)
         self.assertIn("比例 1:2", default_prompt)
-        self.assertIn("完整外轮廓必须位于厂家紫色打印区内", default_prompt)
+        self.assertIn("完整外轮廓必须位于黄色内侧安全线以内", default_prompt)
         self.assertIn("避开摄像头开孔、壳边和圆角", default_prompt)
-        self.assertIn("主要主体放在画布高度约 60%–75% 处", default_prompt)
+        self.assertIn("宽度不超过画布 70%，高度不超过画布 35%", default_prompt)
+        self.assertIn("主体中心安排在画布高度约 60%–75% 处", default_prompt)
         self.assertIn("顶部 35% 只放背景、纹理和非关键装饰", default_prompt)
         self.assertIn("背景与纹理可铺满画布并延伸至边缘", default_prompt)
         self.assertIn("不得为铺满而裁切主体", default_prompt)
-        self.assertIn("若原始描述明确要求主体位于上方，则优先遵循", default_prompt)
+        self.assertIn("即使原始描述要求大特写或主体位于上方", default_prompt)
 
         explicit_prompt = app.build_image_prompt("主体明确放在画面上方", "平面插画", "局部构图")
         self.assertTrue(explicit_prompt.startswith("主体明确放在画面上方\n"))
@@ -137,6 +138,44 @@ class PrintWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(metadata["canvas_size_px"], [1132, 2264])
         self.assertEqual(metadata["measurement_status"], "estimated_from_vendor_reference_image")
+
+    def test_print_canvas_scales_full_artwork_to_80_percent_and_mirrors_background_to_edges(self):
+        source = Image.new("RGBA", (300, 600), (245, 245, 245, 255))
+        ImageDraw.Draw(source).rectangle((80, 180, 220, 420), fill=(230, 20, 40, 255))
+        artwork = app.Artwork(
+            "id", "title", "prompt", "profile", "model", "template", "style", [], "满版", "now", ""
+        )
+
+        output = app.fit_print_canvas(source, artwork)
+        pixels = np.asarray(output)
+        subject = (pixels[:, :, 0] > 200) & (pixels[:, :, 1] < 80)
+        ys, xs = np.where(subject)
+
+        self.assertEqual(output.size, (app.PRINT_WIDTH, app.PRINT_HEIGHT))
+        self.assertGreaterEqual(xs.min(), round(app.PRINT_WIDTH * 0.30))
+        self.assertLessEqual(xs.max(), round(app.PRINT_WIDTH * 0.70))
+        self.assertGreaterEqual(ys.min(), round(app.PRINT_HEIGHT * 0.30))
+        self.assertLessEqual(ys.max(), round(app.PRINT_HEIGHT * 0.70))
+        self.assertTrue(np.allclose(output.getpixel((0, 0)), (245, 245, 245, 255), atol=2))
+        self.assertTrue(np.allclose(
+            output.getpixel((app.PRINT_WIDTH - 1, app.PRINT_HEIGHT - 1)),
+            (245, 245, 245, 255),
+            atol=2,
+        ))
+        self.assertTrue(np.all(pixels[:, :, 3] == 255))
+
+        portrait_source = Image.new("RGBA", (300, 450), (245, 245, 245, 255))
+        ImageDraw.Draw(portrait_source).rectangle((80, 150, 220, 300), fill=(230, 20, 40, 255))
+        portrait_output = app.fit_print_canvas(portrait_source, artwork)
+        portrait_pixels = np.asarray(portrait_output)
+        portrait_subject = (portrait_pixels[:, :, 0] > 200) & (portrait_pixels[:, :, 1] < 80)
+        portrait_ys, portrait_xs = np.where(portrait_subject)
+        self.assertTrue(np.any(portrait_subject))
+        self.assertTrue(np.all(portrait_pixels[:, :, 3] == 255))
+        self.assertGreaterEqual(portrait_xs.min(), round(app.PRINT_WIDTH * 0.30))
+        self.assertLessEqual(portrait_xs.max(), round(app.PRINT_WIDTH * 0.70))
+        self.assertGreaterEqual(portrait_ys.min(), round(app.PRINT_HEIGHT * 0.30))
+        self.assertLessEqual(portrait_ys.max(), round(app.PRINT_HEIGHT * 0.70))
 
     def test_scene_mapping_preserves_unaffected_logo_region(self):
         scenes = app.ensure_scenes()
