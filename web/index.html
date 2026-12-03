@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261203.7">
-  <script defer src="/static/app.js?v=20261203.8"></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261203.8">
+  <script defer src="/static/app.js?v=20261203.9"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -72,14 +72,15 @@
           </section>
 
           <section class="panel canvas-panel">
-            <div class="panel-heading"><div><span class="step">02</span><h2>印刷画布</h2></div><label class="switch-label"><input type="checkbox" id="show-template"><span class="switch"></span>显示刀模参考</label></div>
+            <div class="panel-heading"><div><span class="step">02</span><h2>印刷画布</h2></div><label class="switch-label"><input type="checkbox" id="show-template"><span class="switch"></span>显示打印区与参考线</label></div>
             <div class="canvas-stage" id="canvas-stage">
               <div class="canvas-placeholder" id="canvas-placeholder"><span class="placeholder-art">✧</span><strong>生成或选择一幅作品</strong><span>印花画布预览将在此显示</span></div>
               <img class="print-art hidden" id="print-art" alt="生产画布图案预览，点击放大查看" role="button" tabindex="0" title="点击放大查看">
-              <img class="print-overlay hidden" id="print-overlay" alt="厂家参考线">
+              <img class="print-overlay hidden" id="print-overlay" alt="紫色厂家打印区、主体安全范围与摄像头参考线">
               <span class="canvas-dim dim-top">1618 px</span><span class="canvas-dim dim-side">3289 px</span>
             </div>
-            <div class="canvas-caption"><span><i class="dot dot-teal"></i>图案范围</span><span><i class="dot dot-outline"></i>厂家定位参考线</span><span class="muted">点击画布可放大 · 参考线不进入生产文件</span></div>
+            <div class="canvas-caption"><span><i class="dot dot-teal"></i>图案范围</span><span><i class="dot dot-outline"></i>厂家定位参考线</span><span class="muted">构图参考 1132 × 2264 px · 生产 TIFF 1618 × 3289 px / 500 DPI</span></div>
+            <div class="print-area-guidance" id="print-area-guidance">主体完整轮廓应在紫色打印区和黄色安全线以内，并避开摄像头开孔、壳边与圆角。顶部 35% 仅放非关键内容，背景可铺满。打印区按厂家参考图估算，请检查主体是否越界并用尺寸/位置控件调整。</div>
             <div class="scene-section-heading"><div><h3>成品场景预览</h3><span>原始 PSD 合成 · 点击图片放大</span></div><button class="button-secondary small-button" id="render-all" disabled>重新渲染 8 张</button></div>
             <div class="scene-grid" id="scene-grid"></div>
           </section>

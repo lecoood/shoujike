@@ -9,7 +9,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 from psd_tools import PSDImage
 
 from model_providers import infer_provider_type
@@ -27,17 +27,21 @@ KEYRING_SERVICE = "印物工作台模型配置"
 PRINT_WIDTH = 1618
 PRINT_HEIGHT = 3289
 PRINT_DPI = 500
+COMPOSITION_WIDTH = 1132
+COMPOSITION_HEIGHT = 2264
 MOCKUP_WIDTH = 1575
 MOCKUP_HEIGHT = 3150
+TEMPLATE_REFERENCE = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
+PRINTABLE_AREA_MASK = APP_ROOT / "assets" / "templates" / "printable_area_1132x2264.png"
+SUBJECT_SAFE_AREA_MASK = APP_ROOT / "assets" / "templates" / "subject_safe_area_1132x2264.png"
 AUTO_PALETTE_GUIDANCE = (
     "颜色优先遵循图案描述中明确指定的要求。没有指定颜色时，请依据主体元素、绘画方式和整体氛围自动搭配协调配色，"
     "明确区分背景、主体和点缀色，并保持适合手机壳印花的色彩层次。"
 )
 CAMERA_SAFE_COMPOSITION_GUIDANCE = (
-    "天眼阶梯样机的摄像头开孔可能遮挡图案顶部约 28%–31%，请预留顶部 35% 的主体安全区。"
-    "除非原始图案描述明确要求主体位于上方，否则将主要主体的视觉中心安排在画布高度约 60%–75% 处；"
-    "顶部安全区只放可被局部遮挡而不影响识别的背景、纹理和非关键装饰。"
-    "背景与纹理仍可铺满画布并延伸至边缘，顶部不需要留白。若原始描述明确要求主体位于上方，则优先遵循该要求。"
+    "构图参考画布 1132 × 2264 px（1:2）。主体完整外轮廓必须位于厂家紫色打印区内，避开摄像头开孔、壳边和圆角，并留出间距。"
+    "主要主体放在画布高度约 60%–75% 处。顶部 35% 只放背景、纹理和非关键装饰。"
+    "背景与纹理可铺满画布并延伸至边缘，不留白；不得为铺满而裁切主体。若原始描述明确要求主体位于上方，则优先遵循该要求，但主体仍须完整留在紫色打印区并避开摄像头开孔。"
 )
 SCENE_NAMES = [
     "正面酒红手持", "花瓶侧握", "黑壳斜握", "象牙白平铺",
@@ -109,6 +113,7 @@ def build_image_prompt(prompt: str, style: str, placement: str, model: str = "")
     parts = [
         prompt.strip(),
         "产品模板：UV Apple iPhone 17 Pro Max 天眼阶梯",
+        f"构图参考画布：{COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px，比例 1:2",
         f"目标印刷画布：{PRINT_WIDTH} × {PRINT_HEIGHT} px，{PRINT_DPI} DPI，纵向比例约 0.492",
         f"绘画方式：{style}",
         f"配色策略：{AUTO_PALETTE_GUIDANCE}",
@@ -119,6 +124,72 @@ def build_image_prompt(prompt: str, style: str, placement: str, model: str = "")
     if model:
         parts.append(f"当前模型：{model}")
     return "\n".join(parts)
+
+
+def fit_without_cropping(source: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """Fit all source content, extending its edge background to fill the target."""
+    source = ImageOps.exif_transpose(source).convert("RGBA")
+    fitted = ImageOps.contain(source, size, method=Image.Resampling.LANCZOS)
+    pad_left = (size[0] - fitted.width) // 2
+    pad_right = size[0] - fitted.width - pad_left
+    pad_top = (size[1] - fitted.height) // 2
+    pad_bottom = size[1] - fitted.height - pad_top
+    if not any((pad_left, pad_right, pad_top, pad_bottom)):
+        return fitted
+    pixels = np.asarray(fitted)
+    border_mode = cv2.BORDER_REFLECT_101 if min(fitted.size) > 1 else cv2.BORDER_REPLICATE
+    extended = cv2.copyMakeBorder(
+        pixels,
+        pad_top,
+        pad_bottom,
+        pad_left,
+        pad_right,
+        border_mode,
+    )
+    return Image.fromarray(extended, "RGBA")
+
+
+def build_template_overlay() -> Image.Image:
+    if not TEMPLATE_REFERENCE.is_file():
+        raise FileNotFoundError(f"厂家参考线文件不存在：{TEMPLATE_REFERENCE.name}")
+    if not PRINTABLE_AREA_MASK.is_file() or not SUBJECT_SAFE_AREA_MASK.is_file():
+        raise FileNotFoundError("厂家打印区参考遮罩文件缺失。")
+
+    with Image.open(TEMPLATE_REFERENCE) as source:
+        pixels = np.asarray(source.convert("RGBA")).copy()
+    darkness = 255 - pixels[:, :, :3].min(axis=2)
+    line_alpha = np.where(darkness > 18, np.minimum(230, darkness.astype(np.uint16) * 2), 0).astype(np.uint8)
+    line_art = Image.fromarray(pixels, "RGBA")
+    line_art.putalpha(Image.fromarray(line_alpha, "L"))
+    overlay = Image.new("RGBA", (PRINT_WIDTH, PRINT_HEIGHT), (0, 0, 0, 0))
+
+    with Image.open(PRINTABLE_AREA_MASK) as source_mask:
+        print_mask = source_mask.convert("L").resize((PRINT_WIDTH, PRINT_HEIGHT), Image.Resampling.NEAREST)
+    tint = Image.new("RGBA", (PRINT_WIDTH, PRINT_HEIGHT), (246, 0, 255, 34))
+    tint.putalpha(print_mask.point(lambda value: round(value * 34 / 255)))
+    overlay.alpha_composite(tint)
+    overlay.alpha_composite(line_art)
+
+    with Image.open(SUBJECT_SAFE_AREA_MASK) as source_mask:
+        safe_mask = source_mask.convert("L").resize((PRINT_WIDTH, PRINT_HEIGHT), Image.Resampling.NEAREST)
+    safe_pixels = np.asarray(safe_mask)
+    contours, _ = cv2.findContours((safe_pixels > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    draw = ImageDraw.Draw(overlay)
+    for contour in contours:
+        points = [tuple(map(int, point)) for point in contour.reshape(-1, 2)]
+        if len(points) > 2:
+            draw.line(points + [points[0]], fill=(255, 190, 0, 230), width=3)
+
+    camera_safe_line = round(PRINT_HEIGHT * 0.35)
+    dash_width = 34
+    gap_width = 20
+    for x in range(0, PRINT_WIDTH, dash_width + gap_width):
+        draw.line(
+            (x, camera_safe_line, min(x + dash_width, PRINT_WIDTH - 1), camera_safe_line),
+            fill=(255, 190, 0, 230),
+            width=3,
+        )
+    return overlay
 
 
 def ensure_scenes() -> list[Path]:
@@ -150,7 +221,7 @@ def fit_print_canvas(source: Image.Image, artwork: Artwork) -> Image.Image:
     width = max(1, round(PRINT_WIDTH * artwork.scale / 100))
     height = max(1, round(PRINT_HEIGHT * artwork.scale / 100))
     if artwork.placement == "满版":
-        fitted = ImageOps.fit(source, (width, height), method=Image.Resampling.LANCZOS)
+        fitted = fit_without_cropping(source, (width, height))
     else:
         fitted = source.copy()
         fitted.thumbnail((width, height), Image.Resampling.LANCZOS)
@@ -284,7 +355,7 @@ def _load_calibrations_cached(source_mtime_ns: int) -> list[dict[str, Any]]:
 
 def fit_mockup_canvas(source: Image.Image) -> Image.Image:
     source = ImageOps.exif_transpose(source).convert("RGBA")
-    return ImageOps.fit(source, (MOCKUP_WIDTH, MOCKUP_HEIGHT), method=Image.Resampling.LANCZOS)
+    return fit_without_cropping(source, (MOCKUP_WIDTH, MOCKUP_HEIGHT))
 
 
 def render_scene(base_path: Path, art: Image.Image, calibration: dict[str, Any] | None) -> Image.Image:

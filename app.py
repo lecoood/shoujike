@@ -40,6 +40,7 @@ from workbench_core import (
     Artwork,
     ModelProfile,
     build_image_prompt,
+    build_template_overlay,
     ensure_scenes,
     fit_print_canvas,
     fit_mockup_canvas,
@@ -458,7 +459,7 @@ class MainWindow(QMainWindow):
         self.reuse_button = QPushButton("用已保存图案重新生成 8 张预览")
         self.reuse_button.clicked.connect(self.render_previews)
         layout.addWidget(self.reuse_button)
-        note = QLabel("模型生成结果会作为独立作品保存。印刷模板为 1618 × 3289 px / 500 DPI。刀模与安全区精确尺寸等待厂商资料确认。")
+        note = QLabel("构图参考画布为 1132 × 2264 px。主体完整轮廓应落在紫色打印区内并避开顶部 35% 摄像头区；背景可以铺满画布。打印区边界按厂家参考图估算。生产 TIFF 仍为 1618 × 3289 px / 500 DPI。")
         note.setObjectName("muted")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -475,8 +476,8 @@ class MainWindow(QMainWindow):
         self.canvas_info = QLabel(f"{PRINT_WIDTH} × {PRINT_HEIGHT} px  ·  {PRINT_DPI} DPI")
         self.canvas_info.setObjectName("muted")
         header.addWidget(self.canvas_info)
-        self.overlay_checkbox = QCheckBox("显示厂家参考线")
-        self.overlay_checkbox.setToolTip("仅作定位参考，不会进入生产图。刀模颜色含义仍需厂商确认。")
+        self.overlay_checkbox = QCheckBox("显示打印区与参考线")
+        self.overlay_checkbox.setToolTip("紫色打印区与顶部安全线基于厂家参考图估算，仅用于校对，不会进入生产文件。")
         self.overlay_checkbox.toggled.connect(self.refresh_canvas)
         header.addWidget(self.overlay_checkbox)
         layout.addLayout(header)
@@ -819,15 +820,7 @@ class MainWindow(QMainWindow):
     def _reference_overlay(self) -> QPixmap | None:
         if self.template_overlay_cache is not None:
             return self.template_overlay_cache
-        reference_path = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
-        if not reference_path.exists():
-            return None
-        reference = Image.open(reference_path).convert("RGBA")
-        pixels = np.asarray(reference).copy()
-        darkness = 255 - pixels[:, :, :3].min(axis=2)
-        alpha = np.minimum(230, darkness.astype(np.uint16) * 2)
-        pixels[:, :, 3] = np.where(darkness > 18, alpha, 0).astype(np.uint8)
-        self.template_overlay_cache = image_to_pixmap(Image.fromarray(pixels, "RGBA"))
+        self.template_overlay_cache = image_to_pixmap(build_template_overlay())
         return self.template_overlay_cache
 
     def refresh_canvas(self, *_):

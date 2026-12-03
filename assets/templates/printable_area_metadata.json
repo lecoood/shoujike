@@ -1,0 +1,29 @@
+{
+  "canvas_size_px": [
+    1132,
+    2264
+  ],
+  "aspect_ratio": "1:2",
+  "printable_area_mask": "printable_area_1132x2264.png",
+  "subject_safe_area_mask": "subject_safe_area_1132x2264.png",
+  "measurement_status": "estimated_from_vendor_reference_image",
+  "source_reference": "user-provided magenta print-area reference shown with the vendor specification PDF",
+  "source_image_size_px": [
+    299,
+    443
+  ],
+  "phone_bounds_in_source_px": [
+    44,
+    40,
+    237,
+    430
+  ],
+  "mask_color_rgb": [
+    246,
+    0,
+    255
+  ],
+  "subject_margin_px": 23,
+  "reserved_top_fraction": 0.35,
+  "note": "The PDF numeric boundary was not available in the local extraction tools. This mask is a visual estimate from the user-supplied reference image, not a vendor-measured production polygon."
+}

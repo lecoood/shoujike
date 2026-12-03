@@ -4,17 +4,23 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 import app
+from workbench_core import fit_without_cropping
 
 
 class PrintWorkflowTests(unittest.TestCase):
     def test_image_prompt_protects_camera_crop_zone_and_honors_explicit_upper_placement(self):
         default_prompt = app.build_image_prompt("一只白色猫咪", "平面插画", "满版")
-        self.assertIn("顶部 35% 的主体安全区", default_prompt)
-        self.assertIn("画布高度约 60%–75% 处", default_prompt)
-        self.assertIn("背景与纹理仍可铺满画布", default_prompt)
+        self.assertIn("1132 × 2264 px", default_prompt)
+        self.assertIn("比例 1:2", default_prompt)
+        self.assertIn("完整外轮廓必须位于厂家紫色打印区内", default_prompt)
+        self.assertIn("避开摄像头开孔、壳边和圆角", default_prompt)
+        self.assertIn("主要主体放在画布高度约 60%–75% 处", default_prompt)
+        self.assertIn("顶部 35% 只放背景、纹理和非关键装饰", default_prompt)
+        self.assertIn("背景与纹理可铺满画布并延伸至边缘", default_prompt)
+        self.assertIn("不得为铺满而裁切主体", default_prompt)
         self.assertIn("若原始描述明确要求主体位于上方，则优先遵循", default_prompt)
 
         explicit_prompt = app.build_image_prompt("主体明确放在画面上方", "平面插画", "局部构图")
@@ -101,6 +107,35 @@ class PrintWorkflowTests(unittest.TestCase):
             with Image.open(path) as exported:
                 self.assertEqual(exported.size, (1618, 3289))
                 self.assertEqual(exported.info["dpi"], (500.0, 500.0))
+
+    def test_fit_without_cropping_preserves_source_content_and_fills_both_canvas_ratios(self):
+        source = Image.new("RGBA", (300, 600), (20, 40, 60, 255))
+        draw = ImageDraw.Draw(source)
+        draw.rectangle((140, 5, 160, 25), fill=(255, 0, 0, 255))
+        draw.rectangle((140, 575, 160, 595), fill=(0, 255, 0, 255))
+        draw.rectangle((5, 290, 25, 310), fill=(0, 0, 255, 255))
+        draw.rectangle((275, 290, 295, 310), fill=(255, 255, 0, 255))
+
+        composition = fit_without_cropping(source, (1132, 2264))
+        mockup = app.fit_mockup_canvas(source)
+        self.assertEqual(composition.size, (1132, 2264))
+        self.assertEqual(mockup.size, (1575, 3150))
+        self.assertEqual(composition.getpixel((566, 57)), (255, 0, 0, 255))
+        self.assertEqual(composition.getpixel((566, 2207)), (0, 255, 0, 255))
+        self.assertEqual(composition.getpixel((57, 1132)), (0, 0, 255, 255))
+        self.assertEqual(composition.getpixel((1075, 1132)), (255, 255, 0, 255))
+
+    def test_template_overlay_shows_estimated_print_and_subject_safe_areas(self):
+        overlay = app.build_template_overlay()
+        self.assertEqual(overlay.size, (app.PRINT_WIDTH, app.PRINT_HEIGHT))
+        self.assertGreater(overlay.getpixel((app.PRINT_WIDTH // 2, app.PRINT_HEIGHT // 2))[3], 0)
+        self.assertEqual(overlay.getpixel((0, 0))[3], 0)
+        metadata = app.load_json(
+            app.APP_ROOT / "assets" / "templates" / "printable_area_metadata.json",
+            {},
+        )
+        self.assertEqual(metadata["canvas_size_px"], [1132, 2264])
+        self.assertEqual(metadata["measurement_status"], "estimated_from_vendor_reference_image")
 
     def test_scene_mapping_preserves_unaffected_logo_region(self):
         scenes = app.ensure_scenes()

@@ -50,6 +50,7 @@ from workbench_core import (
     Artwork,
     ModelProfile,
     build_image_prompt,
+    build_template_overlay,
     ensure_scenes,
     fit_print_canvas,
     fit_mockup_canvas,
@@ -225,14 +226,10 @@ def _template_overlay() -> Image.Image:
     global TEMPLATE_OVERLAY
     if TEMPLATE_OVERLAY is not None:
         return TEMPLATE_OVERLAY
-    reference_path = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
-    if not reference_path.exists():
-        raise HTTPException(status_code=404, detail="厂家参考线图不存在。")
-    with Image.open(reference_path) as source:
-        pixels = np.asarray(source.convert("RGBA")).copy()
-    darkness = 255 - pixels[:, :, :3].min(axis=2)
-    pixels[:, :, 3] = np.where(darkness > 18, np.minimum(230, darkness.astype(np.uint16) * 2), 0).astype(np.uint8)
-    TEMPLATE_OVERLAY = Image.fromarray(pixels, "RGBA")
+    try:
+        TEMPLATE_OVERLAY = build_template_overlay()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     return TEMPLATE_OVERLAY
 
 
@@ -561,6 +558,8 @@ def templates():
         "width_px": PRINT_WIDTH,
         "height_px": PRINT_HEIGHT,
         "dpi": PRINT_DPI,
+        "composition_canvas": {"width_px": 1132, "height_px": 2264, "aspect_ratio": "1:2"},
+        "printable_area": {"source": "vendor-reference-estimate", "mask_available": True},
         "source_psd": ASSET_PSD.name,
         "scenes": [
             {
