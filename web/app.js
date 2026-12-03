@@ -53,7 +53,7 @@ function setScreen(name) {
   state.selectedScreen = name;
   document.querySelectorAll(".screen").forEach((screen) => screen.classList.toggle("active", screen.id === `screen-${name}`));
   document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.screen === name));
-  const labels = { design: "设计工作台", artworks: "作品列表", models: "模型配置", delivery: "交付导出" };
+  const labels = { design: "设计工作台", artworks: "作品列表", models: "模型配置", delivery: "交付导出", "export-settings": "导出设置" };
   $("page-crumb").textContent = labels[name] || "设计工作台";
   if (name === "artworks") renderArtworks();
   if (name === "delivery") fillDeliverySelect();

@@ -774,6 +774,16 @@ input[type=range]{width:100%;
   color:#839189;
   line-height:1.75;
   margin:0}
+.export-settings-layout{grid-template-columns:repeat(2,minmax(0,1fr));max-width:990px}
+.export-setting-card{min-height:230px}
+.export-setting-card h2{font-size:13px;margin:17px 0 13px}
+.download-steps{display:grid;gap:12px;list-style:none;margin:0;padding:0}
+.download-steps li{display:grid;grid-template-columns:22px 1fr;gap:9px;align-items:start;color:#839189;font-size:10px;line-height:1.65}
+.download-steps li>span{width:20px;height:20px;display:grid;place-items:center;border-radius:50%;background:#e9f3ed;color:var(--teal);font-weight:700;font-size:9px}
+.download-steps strong{color:#52635a;font-weight:600}
+.browser-download-note{grid-column:1/-1;padding:15px 18px;background:#f7faf8;border:1px solid #e7eee9}
+.browser-download-note strong{display:block;color:#52635a;font-size:10px;margin-bottom:5px}
+.browser-download-note p{margin:0;color:#839189;font-size:9px;line-height:1.75}
 .note-spec{display:grid;
   grid-template-columns:1fr 1fr;
   gap:9px;

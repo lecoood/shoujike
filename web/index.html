@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261203.6">
-  <script defer src="/static/app.js?v=20261203.7"></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261203.7">
+  <script defer src="/static/app.js?v=20261203.8"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -22,6 +22,7 @@
         <button class="nav-item" data-screen="artworks"><span class="nav-icon">▦</span>作品列表<span class="nav-count" id="artwork-count">0</span></button>
         <button class="nav-item" data-screen="models"><span class="nav-icon">⚙</span>模型配置</button>
         <button class="nav-item" data-screen="delivery"><span class="nav-icon">⇧</span>交付导出</button>
+        <button class="nav-item" data-screen="export-settings" aria-label="导出设置" title="导出设置"><span class="nav-icon">↓</span>导出设置</button>
       </nav>
       <div class="sidebar-spacer"></div>
       <div class="template-mini">
@@ -140,6 +141,34 @@
             <button class="button-primary full-button" id="export-button">打包并下载</button><div class="form-message" id="delivery-message" role="status"></div>
           </section>
           <section class="panel delivery-note"><div class="delivery-icon">⇩</div><h2>文件在本机生成</h2><p>生产图、场景 JPG 和清单保存在工作台的交付目录。下载包内使用商品 ID 统一命名，场景图只替换印花，不包含在生产 TIFF 中。</p><div class="note-spec"><span>印刷画布</span><strong>1618 × 3289 px</strong><span>分辨率</span><strong>500 DPI</strong><span>商品预览</span><strong>8 张 JPG</strong></div></section>
+        </div>
+      </section>
+
+      <section class="screen" id="screen-export-settings">
+        <div class="page-heading"><div><div class="eyebrow">BROWSER DOWNLOAD SETTINGS</div><h1>导出设置</h1><p>设置 Chrome 保存工作台导出文件的位置。</p></div><span class="tag tag-green">Chrome 浏览器</span></div>
+        <div class="delivery-layout export-settings-layout">
+          <section class="panel delivery-note export-setting-card">
+            <div class="delivery-icon">⌂</div>
+            <h2>固定保存到指定文件夹</h2>
+            <ol class="download-steps">
+              <li><span>1</span><div>打开 Chrome 右上角菜单 <strong>⋮</strong>，进入<strong>设置</strong>。</div></li>
+              <li><span>2</span><div>打开<strong>下载内容</strong>设置。</div></li>
+              <li><span>3</span><div>在<strong>位置</strong>旁选择<strong>更改</strong>，然后选定保存文件夹。</div></li>
+            </ol>
+          </section>
+          <section class="panel delivery-note export-setting-card">
+            <div class="delivery-icon">⇩</div>
+            <h2>每次导出时选择文件夹</h2>
+            <ol class="download-steps">
+              <li><span>1</span><div>在 Chrome 的<strong>设置 → 下载内容</strong>中找到下载位置选项。</div></li>
+              <li><span>2</span><div>开启<strong>下载前询问每个文件的保存位置</strong>。</div></li>
+              <li><span>3</span><div>之后每次下载交付 ZIP，Chrome 都会让你选择保存位置。</div></li>
+            </ol>
+          </section>
+          <section class="panel browser-download-note">
+            <strong>下载位置由 Chrome 管理</strong>
+            <p>此远程工作台无法读取或更改 Chrome 的下载目录。该设置会影响当前 Chrome 配置中的所有下载。工作台先在服务器生成交付 ZIP，再由浏览器下载到你选择的位置。</p>
+          </section>
         </div>
       </section>
     </main>
