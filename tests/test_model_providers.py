@@ -1,0 +1,148 @@
+import base64
+import io
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+import model_providers as providers
+
+
+class FakeResponse:
+    def __init__(self, payload=None, status_code=200, headers=None, text="", lines=None, content=b""):
+        self.payload = payload
+        self.status_code = status_code
+        self.headers = headers or {"content-type": "application/json"}
+        self.text = text
+        self.lines = lines or []
+        self.content = content
+        self.ok = 200 <= status_code < 400
+        self.reason = "test response"
+
+    def json(self):
+        if self.payload is None:
+            raise ValueError("response has no JSON payload")
+        return self.payload
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise ValueError(f"HTTP {self.status_code}")
+
+    def iter_lines(self, decode_unicode=False):
+        return iter(self.lines)
+
+
+def tiny_png() -> bytes:
+    image = Image.new("RGB", (2, 2), (24, 128, 210))
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+class ProviderAdapterTests(unittest.TestCase):
+    def test_legacy_profiles_infer_the_provider_from_model_id(self):
+        self.assertEqual(providers.infer_provider_type("seedream-image-v5.0-pro", "https://tokenhub.tencentmaas.com/v1"), "tokenhub_seedream")
+        self.assertEqual(providers.infer_provider_type("hy-image-v3.5-preview"), "tokenhub_hy")
+        self.assertEqual(providers.infer_provider_type("wand-vega-image-1.5-pro"), "tokenhub_wand")
+        self.assertEqual(providers.infer_provider_type("kling-image-v3-omni"), "tokenhub_kling")
+        self.assertEqual(providers.infer_provider_type("gpt-image-1"), "openai_images")
+
+    def test_provider_routes_match_tokenhub_image_documentation(self):
+        base = "https://tokenhub.tencentmaas.com/v1"
+        self.assertEqual(providers.provider_request_url("tokenhub_hy", base), "https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v35-generation")
+        self.assertEqual(providers.provider_request_url("tokenhub_seedream", base), "https://tokenhub.tencentmaas.com/v1/wand/si-image/generation")
+        self.assertEqual(providers.provider_request_url("tokenhub_wand", base), "https://tokenhub.tencentmaas.com/v1/wand/vega-images/generations")
+        self.assertEqual(providers.provider_request_url("tokenhub_kling", base), "https://tokenhub.tencentmaas.com/v1/wand/kling-image/generation")
+        self.assertEqual(providers.provider_request_url("openai_images", base), "https://tokenhub.tencentmaas.com/v1/images/generations")
+
+    def test_seedream_sync_request_parses_url_image(self):
+        response = FakeResponse({"data": [{"url": "https://images.example.test/result.png"}]})
+        image_response = FakeResponse(content=tiny_png())
+        with patch.object(providers.requests, "post", return_value=response) as post, patch.object(providers.requests, "get", return_value=image_response):
+            image = providers.generate_image(
+                "tokenhub_seedream",
+                "https://tokenhub.tencentmaas.com/v1",
+                "seedream-image-v5.0-pro",
+                "test-key",
+                "Minimal vertical design",
+            )
+        self.assertEqual(image.size, (2, 2))
+        self.assertEqual(post.call_args.args[0], "https://tokenhub.tencentmaas.com/v1/wand/si-image/generation")
+        body = post.call_args.kwargs["json"]
+        self.assertEqual(body["model"], "seedream-image-v5.0-pro")
+        self.assertEqual(body["response_format"], "url")
+        self.assertEqual(body["size"], "2K")
+
+    def test_hy_stream_extracts_final_image_url(self):
+        event = {"choices": [{"delta": {"image": {"url": "https://images.example.test/hy.png"}}}]}
+        line = "data: " + __import__("json").dumps(event)
+        response = FakeResponse(headers={"content-type": "text/event-stream"}, lines=[line, "data: [DONE]"])
+        with patch.object(providers.requests, "post", return_value=response) as post, patch.object(providers.requests, "get", return_value=FakeResponse(content=tiny_png())):
+            image = providers.generate_image(
+                "tokenhub_hy",
+                "https://tokenhub.tencentmaas.com",
+                "hy-image-v3.5-preview",
+                "test-key",
+                "A blue circle",
+            )
+        self.assertEqual(image.size, (2, 2))
+        self.assertIn("/v1/wand/hunyuan-image/v35-generation", post.call_args.args[0])
+        self.assertTrue(post.call_args.kwargs["json"]["stream"])
+
+    def test_wand_submission_polls_and_reads_result_url(self):
+        post_response = FakeResponse({"task_id": "wand-task"})
+        poll_response = FakeResponse({"status": "completed", "data": [{"url": "https://images.example.test/wand.png"}]})
+        with patch.object(providers, "POLL_INTERVAL_SECONDS", 0), patch.object(providers.requests, "post", return_value=post_response) as post, patch.object(providers.requests, "get", side_effect=[poll_response, FakeResponse(content=tiny_png())]) as get:
+            image = providers.generate_image(
+                "tokenhub_wand",
+                "https://tokenhub.tencentmaas.com/v1",
+                "wand-vega-image-1.5-pro",
+                "test-key",
+                "A blue circle",
+            )
+        self.assertEqual(image.size, (2, 2))
+        self.assertIn("/v1/wand/vega-images/generations", post.call_args.args[0])
+        self.assertEqual(get.call_args_list[0].args[0], "https://tokenhub.tencentmaas.com/v1/wand/vega-images/tasks/wand-task")
+
+    def test_kling_submission_polls_task_result_images(self):
+        post_response = FakeResponse({"code": 0, "data": {"task_id": "kling-task", "task_status": "submitted"}})
+        poll_response = FakeResponse({"code": 0, "data": {"task_status": "succeed", "task_result": {"images": [{"url": "https://images.example.test/kling.png"}]}}})
+        with patch.object(providers, "POLL_INTERVAL_SECONDS", 0), patch.object(providers.requests, "post", return_value=post_response) as post, patch.object(providers.requests, "get", side_effect=[poll_response, FakeResponse(content=tiny_png())]) as get:
+            image = providers.generate_image(
+                "tokenhub_kling",
+                "https://tokenhub.tencentmaas.com/v1",
+                "kling-image-v3-omni",
+                "test-key",
+                "A blue circle",
+            )
+        self.assertEqual(image.size, (2, 2))
+        self.assertIn("/v1/wand/kling-image/generation", post.call_args.args[0])
+        self.assertEqual(post.call_args.kwargs["json"]["aspect_ratio"], "2:3")
+        self.assertEqual(get.call_args_list[0].args[0], "https://tokenhub.tencentmaas.com/v1/wand/kling-image/tasks/kling-task")
+
+    def test_openai_compatible_route_parses_base64_image(self):
+        encoded = base64.b64encode(tiny_png()).decode("ascii")
+        response = FakeResponse({"data": [{"b64_json": encoded}]})
+        with patch.object(providers.requests, "post", return_value=response) as post:
+            image = providers.generate_image(
+                "openai_images",
+                "https://api.example.test/v1",
+                "custom-image-model",
+                "test-key",
+                "A blue circle",
+            )
+        self.assertEqual(image.size, (2, 2))
+        self.assertEqual(post.call_args.args[0], "https://api.example.test/v1/images/generations")
+
+    def test_api_errors_keep_provider_message_and_request_id(self):
+        response = FakeResponse(
+            {"error": {"code": "invalid_parameter", "message_zh": "无效尺寸", "request_id": "request-1"}},
+            status_code=400,
+        )
+        message = providers.format_api_error(response)
+        self.assertIn("无效尺寸", message)
+        self.assertIn("request-1", message)
+
+
+if __name__ == "__main__":
+    unittest.main()

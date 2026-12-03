@@ -1,0 +1,55 @@
+{
+  "source": "第二版天眼阶梯样机-带标志(2).psd",
+  "scene_size": [1000, 1000],
+  "mockup_source_size": [1575, 3150],
+  "scenes": [
+    {
+      "index": 1,
+      "name": "正面酒红手持",
+      "print_mask_layer_index": 2,
+      "foreground_layer_indices": [7, 8]
+    },
+    {
+      "index": 2,
+      "name": "花瓶侧握",
+      "print_mask_layer_index": 1,
+      "foreground_layer_indices": [4, 6]
+    },
+    {
+      "index": 3,
+      "name": "黑壳斜握",
+      "print_mask_layer_index": 1,
+      "foreground_layer_indices": [5, 6]
+    },
+    {
+      "index": 4,
+      "name": "象牙白平铺",
+      "print_mask_layer_index": 6,
+      "foreground_layer_indices": []
+    },
+    {
+      "index": 5,
+      "name": "酒红斜握",
+      "print_mask_layer_index": 2,
+      "foreground_layer_indices": [7, 8]
+    },
+    {
+      "index": 6,
+      "name": "咖色正面手持",
+      "print_mask_layer_index": 2,
+      "foreground_layer_indices": [6, 7]
+    },
+    {
+      "index": 7,
+      "name": "白壳多指手持",
+      "print_mask_layer_index": 1,
+      "foreground_layer_indices": [8, 10, 11]
+    },
+    {
+      "index": 8,
+      "name": "黑壳近景手持",
+      "print_mask_layer_index": 1,
+      "foreground_layer_indices": [5, 6, 7, 8]
+    }
+  ]
+}

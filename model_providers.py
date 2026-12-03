@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import base64
+import json
+import time
+from io import BytesIO
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import requests
+from PIL import Image
+
+
+TOKENHUB_BASE_URL = "https://tokenhub.tencentmaas.com"
+POLL_INTERVAL_SECONDS = 3
+POLL_TIMEOUT_SECONDS = 300
+
+PROVIDER_OPTIONS = {
+    "tokenhub_hy": {
+        "label": "TokenHub · Hy Image 3.5",
+        "base_url": TOKENHUB_BASE_URL + "/v1",
+        "model": "hy-image-v3.5-preview",
+    },
+    "tokenhub_wand": {
+        "label": "TokenHub · WAND Vega Image 1.5 Pro",
+        "base_url": TOKENHUB_BASE_URL + "/v1",
+        "model": "wand-vega-image-1.5-pro",
+    },
+    "tokenhub_kling": {
+        "label": "TokenHub · Kling Image v3 Omni",
+        "base_url": TOKENHUB_BASE_URL + "/v1",
+        "model": "kling-image-v3-omni",
+    },
+    "tokenhub_seedream": {
+        "label": "TokenHub · Seedream Image v5 Pro",
+        "base_url": TOKENHUB_BASE_URL + "/v1",
+        "model": "seedream-image-v5.0-pro",
+    },
+    "openai_images": {
+        "label": "OpenAI 兼容图片接口",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-image-1",
+    },
+}
+
+
+def infer_provider_type(model: str, base_url: str = "") -> str:
+    model_id = model.strip().lower()
+    if model_id.startswith("hy-image"):
+        return "tokenhub_hy"
+    if model_id.startswith("wand-vega-image"):
+        return "tokenhub_wand"
+    if model_id.startswith("kling-image"):
+        return "tokenhub_kling"
+    if model_id.startswith("seedream-image") and "tokenhub" in base_url.lower():
+        return "tokenhub_seedream"
+    return "openai_images"
+
+
+def tokenhub_url(base_url: str, route: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.lower().endswith("/v1"):
+        base = base[:-3]
+    return f"{base}/v1/{route.lstrip('/')}"
+
+
+def openai_image_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/images/generations"):
+        return base
+    if not urlparse(base).path.rstrip("/").endswith("/v1"):
+        base += "/v1"
+    return base + "/images/generations"
+
+
+def model_catalog_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/models"):
+        return base
+    if not urlparse(base).path.rstrip("/").endswith("/v1"):
+        base += "/v1"
+    return base + "/models"
+
+
+def provider_request_url(provider_type: str, base_url: str) -> str:
+    routes = {
+        "tokenhub_hy": "wand/hunyuan-image/v35-generation",
+        "tokenhub_wand": "wand/vega-images/generations",
+        "tokenhub_kling": "wand/kling-image/generation",
+        "tokenhub_seedream": "wand/si-image/generation",
+    }
+    if provider_type == "openai_images":
+        return openai_image_url(base_url)
+    route = routes.get(provider_type)
+    if not route:
+        raise ValueError(f"不支持的图片接口类型：{provider_type}")
+    return tokenhub_url(base_url, route)
+
+
+def build_request_payload(provider_type: str, model: str, prompt: str) -> dict[str, Any]:
+    if provider_type == "tokenhub_seedream" and len(prompt) > 600:
+        raise ValueError("Seedream v5 Pro 提示词上限为 600 个字符，请缩短描述后重试。")
+    if provider_type == "tokenhub_hy":
+        return {
+            "model": model,
+            "size": "1618x3289",
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": prompt}],
+            }],
+            "stream": True,
+        }
+    if provider_type == "tokenhub_seedream":
+        return {
+            "model": model,
+            "prompt": prompt,
+            "size": "2K",
+            "response_format": "url",
+            "watermark": False,
+        }
+    if provider_type == "tokenhub_wand":
+        return {
+            "model": model,
+            "prompt": prompt,
+            "size": "1024x1536",
+        }
+    if provider_type == "tokenhub_kling":
+        return {
+            "model": model,
+            "prompt": prompt,
+            "aspect_ratio": "2:3",
+            "resolution": "2k",
+            "n": 1,
+            "watermark_info": {"enabled": False},
+        }
+    if provider_type == "openai_images":
+        return {"model": model, "prompt": prompt, "size": "1024x1536"}
+    raise ValueError(f"不支持的图片接口类型：{provider_type}")
+
+
+def format_api_error(response: requests.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        detail = payload.get("error", payload)
+        if isinstance(detail, dict):
+            message = detail.get("message_zh") or detail.get("message") or detail.get("detail")
+            code = detail.get("code") or detail.get("type")
+            request_id = detail.get("request_id") or response.headers.get("x-request-id")
+            parts = [f"HTTP {response.status_code}"]
+            if code:
+                parts.append(str(code))
+            if message:
+                parts.append(str(message))
+            if request_id:
+                parts.append(f"请求编号 {request_id}")
+            return "：".join(parts)
+    return f"HTTP {response.status_code}：{response.text[:600].strip() or response.reason}"
+
+
+def _image_from_url(url: str) -> Image.Image:
+    response = requests.get(url, timeout=60)
+    response.raise_for_status()
+    return Image.open(BytesIO(response.content)).convert("RGBA")
+
+
+def _image_from_value(value: Any) -> Image.Image | None:
+    if isinstance(value, str):
+        if value.startswith("data:image/") and "," in value:
+            value = value.split(",", 1)[1]
+        if value.startswith("http://") or value.startswith("https://"):
+            return _image_from_url(value)
+        try:
+            return Image.open(BytesIO(base64.b64decode(value))).convert("RGBA")
+        except Exception:
+            return None
+    if not isinstance(value, dict):
+        return None
+    for key in ("url", "b64_json", "image_url", "image"):
+        if key in value:
+            image = _image_from_value(value[key])
+            if image is not None:
+                return image
+    return None
+
+
+def _image_from_response(payload: dict[str, Any]) -> Image.Image | None:
+    data = payload.get("data", payload.get("images", []))
+    if isinstance(data, list):
+        for item in data:
+            image = _image_from_value(item)
+            if image is not None:
+                return image
+    choices = payload.get("choices", [])
+    if isinstance(choices, list):
+        for choice in choices:
+            delta = choice.get("delta", {}) if isinstance(choice, dict) else {}
+            message = choice.get("message", {}) if isinstance(choice, dict) else {}
+            for section in (delta, message):
+                image = _image_from_value(section.get("image"))
+                if image is not None:
+                    return image
+                content = section.get("content", [])
+                if isinstance(content, list):
+                    for item in content:
+                        image = _image_from_value(item)
+                        if image is not None:
+                            return image
+    return None
+
+
+def _check_response(response: requests.Response) -> dict[str, Any]:
+    if not response.ok:
+        raise ValueError(format_api_error(response))
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise ValueError(f"接口返回的不是 JSON：{response.text[:400]}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("接口响应格式错误：顶层内容应为 JSON 对象。")
+    if payload.get("error"):
+        raise ValueError(format_api_error(response))
+    code = payload.get("code")
+    if isinstance(code, int) and code != 0:
+        message = payload.get("message") or f"TokenHub 错误码 {code}"
+        request_id = payload.get("request_id")
+        if request_id:
+            message = f"{message}（请求编号 {request_id}）"
+        raise ValueError(message)
+    return payload
+
+
+def _submit_sync(
+    endpoint: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    stream: bool = False,
+) -> Image.Image:
+    response = requests.post(endpoint, headers=headers, json=payload, timeout=(15, 180), stream=stream)
+    if not response.ok:
+        raise ValueError(format_api_error(response))
+    if stream and "text/event-stream" in response.headers.get("content-type", "").lower():
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if not raw_line:
+                continue
+            line = raw_line.decode("utf-8", "replace") if isinstance(raw_line, bytes) else raw_line
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                event = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            choices = event.get("choices", [])
+            if choices:
+                delta = choices[0].get("delta", {})
+                image = _image_from_value(delta.get("image"))
+                if image is not None:
+                    return image
+                if delta.get("error"):
+                    raise ValueError(str(delta["error"]))
+            if event.get("error"):
+                raise ValueError(str(event["error"]))
+        raise ValueError("模型流已结束，但没有返回最终图片 URL。")
+    payload = _check_response(response)
+    image = _image_from_response(payload)
+    if image is None:
+        raise ValueError("图片接口已响应，但响应中没有可读取的图片 URL 或 Base64 数据。")
+    return image
+
+
+def _poll_task(
+    endpoint: str,
+    headers: dict[str, str],
+    task_id: str,
+    provider_type: str,
+    timeout_seconds: int = POLL_TIMEOUT_SECONDS,
+    poll_interval: float = POLL_INTERVAL_SECONDS,
+) -> Image.Image:
+    task_url = endpoint.rstrip("/") + "/" + quote(task_id, safe="")
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        response = requests.get(task_url, headers=headers, timeout=30)
+        payload = _check_response(response)
+        if provider_type == "tokenhub_wand":
+            status = str(payload.get("status", "")).lower()
+            if status == "completed":
+                image = _image_from_response(payload)
+                if image is not None:
+                    return image
+            elif status in {"failed", "cancelled", "incomplete"}:
+                raise ValueError(payload.get("message", f"WAND 任务结束，状态为 {status}。"))
+        else:
+            data = payload.get("data", {})
+            status = str(data.get("task_status", "")).lower() if isinstance(data, dict) else ""
+            if status == "succeed":
+                result = data.get("task_result", {})
+                for key in ("images", "series_images"):
+                    for item in result.get(key, []):
+                        image = _image_from_value(item)
+                        if image is not None:
+                            return image
+                raise ValueError("Kling 任务成功，但响应没有图片 URL。")
+            if status == "failed":
+                raise ValueError(data.get("task_status_msg") or "Kling 图片生成任务失败。")
+        time.sleep(poll_interval)
+    raise TimeoutError("图片生成任务等待超过 5 分钟，请在错误提示中记录任务 ID 后重试。")
+
+
+def generate_image(provider_type: str, base_url: str, model: str, api_key: str, prompt: str) -> Image.Image:
+    endpoint = provider_request_url(provider_type, base_url)
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload = build_request_payload(provider_type, model, prompt)
+    if provider_type == "tokenhub_hy":
+        return _submit_sync(endpoint, headers, payload, stream=True)
+    if provider_type in {"tokenhub_seedream", "openai_images"}:
+        return _submit_sync(endpoint, headers, payload)
+    response = requests.post(endpoint, headers=headers, json=payload, timeout=(15, 180))
+    submitted = _check_response(response)
+    if provider_type == "tokenhub_wand":
+        task_id = submitted.get("task_id")
+        if not task_id:
+            raise ValueError("WAND 提交响应没有 task_id。")
+        return _poll_task(tokenhub_url(base_url, "wand/vega-images/tasks"), headers, task_id, provider_type)
+    if provider_type == "tokenhub_kling":
+        data = submitted.get("data", {})
+        task_id = data.get("task_id") if isinstance(data, dict) else None
+        if not task_id:
+            raise ValueError("Kling 提交响应没有 data.task_id。")
+        return _poll_task(tokenhub_url(base_url, "wand/kling-image/tasks"), headers, task_id, provider_type)
+    raise ValueError(f"不支持的图片接口类型：{provider_type}")
