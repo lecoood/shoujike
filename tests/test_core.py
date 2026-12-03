@@ -15,18 +15,20 @@ class PrintWorkflowTests(unittest.TestCase):
         default_prompt = app.build_image_prompt("一只白色猫咪", "平面插画", "满版")
         self.assertIn("1132 × 2264 px", default_prompt)
         self.assertIn("比例 1:2", default_prompt)
-        self.assertIn("完整外轮廓必须位于黄色内侧安全线以内", default_prompt)
-        self.assertIn("避开摄像头开孔、壳边和圆角", default_prompt)
-        self.assertIn("宽度不超过画布 70%，高度不超过画布 35%", default_prompt)
-        self.assertIn("主体中心安排在画布高度约 60%–75% 处", default_prompt)
-        self.assertIn("顶部 35% 只放背景、纹理和非关键装饰", default_prompt)
-        self.assertIn("背景与纹理可铺满画布并延伸至边缘", default_prompt)
-        self.assertIn("不得为铺满而裁切主体", default_prompt)
-        self.assertIn("即使原始描述要求大特写或主体位于上方", default_prompt)
+        self.assertIn("主体完整留在黄色安全框内", default_prompt)
+        self.assertIn("避开镜头孔、壳边和圆角", default_prompt)
+        self.assertIn("宽≤画布70%、高≤35%", default_prompt)
+        self.assertIn("中心位于画布高度60%–75%", default_prompt)
+        self.assertIn("顶部35%仅放背景、纹理和非关键装饰", default_prompt)
+        self.assertIn("背景铺满边缘，不裁主体", default_prompt)
+        self.assertIn("即使指定大特写或上方构图", default_prompt)
+
+        long_prompt = app.build_image_prompt("风" * 150, "平面插画", "满版", "seedream-image-v5.0-pro")
+        self.assertLessEqual(len(long_prompt), 600)
 
         explicit_prompt = app.build_image_prompt("主体明确放在画面上方", "平面插画", "局部构图")
         self.assertTrue(explicit_prompt.startswith("主体明确放在画面上方\n"))
-        self.assertIn("主体位于上方", explicit_prompt)
+        self.assertIn("即使指定大特写或上方构图", explicit_prompt)
 
     def test_legacy_seedream_profile_migrates_to_tokenhub_seedream_adapter(self):
         profile = app.model_profile_from_data({
