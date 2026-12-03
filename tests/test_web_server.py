@@ -235,10 +235,36 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(artworks[0]["artwork_id"], artwork_id)
         self.assertEqual(artworks[0]["palette"], [])
         self.assertTrue(all(scene["ready"] for scene in artworks[0]["previews"]))
-        self.assertEqual(self.request("GET", f"/api/artworks/{artwork_id}/print-preview.png").status_code, 200)
+        self.assertIn("?v=", artworks[0]["image_url"])
+        self.assertTrue(all("?v=" in scene["url"] for scene in artworks[0]["previews"]))
+        first_print = self.request(
+            "GET",
+            f"/api/artworks/{artwork_id}/print-preview.png?v={artworks[0]['print_preview_version']}",
+        )
+        self.assertEqual(first_print.status_code, 200)
+        self.assertEqual(first_print.headers.get("Cache-Control"), web_server.IMAGE_CACHE_CONTROL)
+        artwork = web_server._load_artwork(artwork_id)
+        first_version = web_server._print_preview_version(artwork)
+        cached_path = web_server._ensure_print_preview(artwork, first_version)
+        cached_mtime = cached_path.stat().st_mtime_ns
+        second_print = self.request(
+            "GET",
+            f"/api/artworks/{artwork_id}/print-preview.png?v={first_version}",
+        )
+        self.assertEqual(second_print.status_code, 200)
+        self.assertEqual(cached_path.stat().st_mtime_ns, cached_mtime)
+        self.assertEqual(self.request("GET", artworks[0]["image_url"]).headers.get("Cache-Control"), web_server.IMAGE_CACHE_CONTROL)
+        self.assertEqual(self.request("GET", artworks[0]["previews"][0]["url"]).headers.get("Cache-Control"), web_server.IMAGE_CACHE_CONTROL)
         updated = self.request("PUT", f"/api/artworks/{artwork_id}", json={"scale": 125, "rotation": 12})
         self.assertEqual(updated.status_code, 200, updated.text)
         self.assertEqual(updated.json()["scale"], 125)
+        self.assertNotEqual(updated.json()["print_preview_version"], first_version)
+        changed_print = self.request(
+            "GET",
+            f"/api/artworks/{artwork_id}/print-preview.png?v={updated.json()['print_preview_version']}",
+        )
+        self.assertEqual(changed_print.status_code, 200)
+        self.assertNotEqual(web_server._ensure_print_preview(web_server._load_artwork(artwork_id), updated.json()["print_preview_version"]), cached_path)
         image_response = self.request("GET", f"/api/artworks/{artwork_id}/previews/4.png")
         with Image.open(io.BytesIO(image_response.content)) as image:
             self.assertEqual(image.size, (1000, 1000))

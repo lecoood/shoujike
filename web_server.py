@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
 import os
@@ -69,6 +70,9 @@ GENERATION_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_GENERATION_WORKERS,
     thread_name_prefix="imprint-generation",
 )
+PRINT_PREVIEW_LOCKS: dict[str, threading.Lock] = {}
+PRINT_PREVIEW_LOCKS_GUARD = threading.Lock()
+IMAGE_CACHE_CONTROL = "private, max-age=31536000, immutable"
 TEMPLATE_OVERLAY: Image.Image | None = None
 PROVIDER_LABELS = {
     "tokenhub_seedream": "TokenHub · Seedream v5 Pro",
@@ -258,19 +262,82 @@ def _load_artwork(artwork_id: str) -> Artwork:
 
 def _public_artwork(artwork: Artwork) -> dict[str, Any]:
     value = asdict(artwork)
-    value["image_url"] = f"/api/artworks/{artwork.artwork_id}/image"
+    image_stat = Path(artwork.image_path).stat()
+    image_version = f"{image_stat.st_mtime_ns:x}-{image_stat.st_size:x}"
+    value["image_url"] = f"/api/artworks/{artwork.artwork_id}/image?v={image_version}"
+    value["print_preview_version"] = _print_preview_version(artwork)
     value.pop("image_path", None)
     preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
-    value["previews"] = [
-        {
+    previews = []
+    for index in range(1, 9):
+        image_path = preview_dir / f"scene_{index:02d}.png"
+        ready = image_path.is_file()
+        version = ""
+        if ready:
+            preview_stat = image_path.stat()
+            version = f"{preview_stat.st_mtime_ns:x}-{preview_stat.st_size:x}"
+        previews.append({
             "index": index,
             "name": SCENE_NAMES[index - 1],
-            "url": f"/api/artworks/{artwork.artwork_id}/previews/{index}.png",
-            "ready": (preview_dir / f"scene_{index:02d}.png").is_file(),
-        }
-        for index in range(1, 9)
-    ]
+            "url": f"/api/artworks/{artwork.artwork_id}/previews/{index}.png?v={version}" if ready else f"/api/artworks/{artwork.artwork_id}/previews/{index}.png",
+            "version": version,
+            "ready": ready,
+        })
+    value["previews"] = previews
     return value
+
+
+def _print_preview_version(artwork: Artwork) -> str:
+    source_stat = Path(artwork.image_path).stat()
+    signature = (
+        source_stat.st_mtime_ns,
+        source_stat.st_size,
+        artwork.scale,
+        artwork.rotation,
+        artwork.opacity,
+        artwork.x_offset,
+        artwork.y_offset,
+        artwork.visible,
+    )
+    return hashlib.sha256(repr(signature).encode("ascii")).hexdigest()[:24]
+
+
+def _print_preview_lock(artwork_id: str) -> threading.Lock:
+    with PRINT_PREVIEW_LOCKS_GUARD:
+        return PRINT_PREVIEW_LOCKS.setdefault(artwork_id, threading.Lock())
+
+
+def _ensure_print_preview(artwork: Artwork, version: str, overlay: bool = False) -> Path:
+    folder = _artwork_folder(artwork.artwork_id) / "previews"
+    folder.mkdir(parents=True, exist_ok=True)
+    suffix = "_overlay" if overlay else ""
+    output_path = folder / f"print_{version}{suffix}.png"
+    if output_path.is_file():
+        return output_path
+    with _print_preview_lock(artwork.artwork_id):
+        if output_path.is_file():
+            return output_path
+        with Image.open(artwork.image_path) as source:
+            canvas = fit_print_canvas(source, artwork)
+        if overlay:
+            canvas.alpha_composite(_template_overlay())
+        temporary = output_path.with_suffix(".png.tmp")
+        canvas.save(temporary, format="PNG", optimize=True)
+        temporary.replace(output_path)
+
+        cached_versions = sorted(
+            folder.glob("print_*.png"),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for stale_path in cached_versions[4:]:
+            stale_path.unlink(missing_ok=True)
+    return output_path
+
+
+def _scene_file_version(path: Path) -> str:
+    file_stat = path.stat()
+    return f"{file_stat.st_mtime_ns:x}-{file_stat.st_size:x}"
 
 
 def _all_artworks() -> list[Artwork]:
@@ -500,7 +567,7 @@ def templates():
                 "index": index,
                 "name": SCENE_NAMES[index - 1],
                 "available": len(scenes) == 8 and len(load_calibrations()) == 8,
-                "url": f"/api/scenes/{index}.png",
+                "url": f"/api/scenes/{index}.png?v={_scene_file_version(scenes[index - 1])}",
             }
             for index in range(1, 9)
         ],
@@ -527,7 +594,11 @@ def scene_image(index: int):
     scenes = ensure_scenes()
     if index < 1 or index > len(scenes):
         raise HTTPException(status_code=404, detail="场景不存在。")
-    return FileResponse(scenes[index - 1], media_type="image/png")
+    return FileResponse(
+        scenes[index - 1],
+        media_type="image/png",
+        headers={"Cache-Control": IMAGE_CACHE_CONTROL},
+    )
 
 
 @app.get("/api/template/overlay.png")
@@ -569,19 +640,23 @@ def get_artwork(artwork_id: str):
 @app.get("/api/artworks/{artwork_id}/image")
 def artwork_image(artwork_id: str):
     artwork = _load_artwork(artwork_id)
-    return FileResponse(artwork.image_path, media_type="image/png")
+    return FileResponse(
+        artwork.image_path,
+        media_type="image/png",
+        headers={"Cache-Control": IMAGE_CACHE_CONTROL},
+    )
 
 
 @app.get("/api/artworks/{artwork_id}/print-preview.png")
 def print_preview(artwork_id: str, overlay: bool = False):
     artwork = _load_artwork(artwork_id)
-    with Image.open(artwork.image_path) as source:
-        canvas = fit_print_canvas(source, artwork)
-    if overlay:
-        canvas.alpha_composite(_template_overlay())
-    output = io.BytesIO()
-    canvas.save(output, format="PNG")
-    return Response(output.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
+    version = _print_preview_version(artwork)
+    preview_path = _ensure_print_preview(artwork, version, overlay)
+    return FileResponse(
+        preview_path,
+        media_type="image/png",
+        headers={"Cache-Control": IMAGE_CACHE_CONTROL},
+    )
 
 
 @app.put("/api/artworks/{artwork_id}")
@@ -678,7 +753,9 @@ def render_one_preview(artwork_id: str, index: int):
         output_path = _render_artwork_scene(artwork, index)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"index": index, "url": f"/api/artworks/{artwork_id}/previews/{index}.png", "file": output_path.name}
+    value = _public_artwork(artwork)
+    value["rendered_scene"] = {"index": index, "file": output_path.name}
+    return value
 
 
 @app.get("/api/artworks/{artwork_id}/previews/{index}.png")
@@ -689,7 +766,11 @@ def preview_image(artwork_id: str, index: int):
     image_path = _artwork_folder(artwork_id) / "previews" / f"scene_{index:02d}.png"
     if not image_path.is_file():
         raise HTTPException(status_code=404, detail="这张场景预览尚未生成。")
-    return FileResponse(image_path, media_type="image/png", headers={"Cache-Control": "no-store"})
+    return FileResponse(
+        image_path,
+        media_type="image/png",
+        headers={"Cache-Control": IMAGE_CACHE_CONTROL},
+    )
 
 
 def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:

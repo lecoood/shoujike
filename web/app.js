@@ -298,7 +298,7 @@ function updateArtworkStats() {
 
 function getSceneUrl(artwork, index) {
   const scene = artwork?.previews?.find((item) => item.index === index);
-  return scene?.ready ? `${scene.url}?v=${encodeURIComponent(artwork.created_at)}` : `/api/scenes/${index}.png`;
+  return scene?.ready ? scene.url : `/api/scenes/${index}.png`;
 }
 
 function renderSceneGrid() {
@@ -323,7 +323,7 @@ function renderSceneGrid() {
 function openScene(index) {
   state.openSceneIndex = index;
   const url = getSceneUrl(state.selectedArtwork, index);
-  $("scene-large").src = `${url}${url.includes("?") ? "&" : "?"}view=${Date.now()}`;
+  $("scene-large").src = url;
   $("scene-large-overlay").classList.add("hidden");
   const name = state.template?.scenes?.[index - 1]?.name || `场景 ${index}`;
   const ready = state.selectedArtwork?.previews?.find((item) => item.index === index)?.ready;
@@ -335,7 +335,8 @@ function openScene(index) {
 function openPrintArtwork() {
   if (!state.selectedArtwork) return;
   state.openSceneIndex = 0;
-  $("scene-large").src = `/api/artworks/${state.selectedArtwork.artwork_id}/print-preview.png?v=${Date.now()}`;
+  const version = encodeURIComponent(state.selectedArtwork.print_preview_version || "");
+  $("scene-large").src = `/api/artworks/${state.selectedArtwork.artwork_id}/print-preview.png?v=${version}`;
   const overlay = $("scene-large-overlay");
   overlay.classList.toggle("hidden", !$("show-template").checked);
   if (!overlay.classList.contains("hidden")) overlay.src = "/api/template/overlay.png";
@@ -350,10 +351,10 @@ function renderSelectedArtwork() {
   $("canvas-placeholder").classList.toggle("hidden", hasArtwork);
   $("print-art").classList.toggle("hidden", !hasArtwork);
   if (hasArtwork) {
-    $("print-art").src = `/api/artworks/${artwork.artwork_id}/print-preview.png?v=${Date.now()}`;
+    $("print-art").src = `/api/artworks/${artwork.artwork_id}/print-preview.png?v=${encodeURIComponent(artwork.print_preview_version || "")}`;
     $("selected-title").textContent = artwork.title || "未命名作品";
     $("selected-date").textContent = new Date(artwork.created_at).toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" });
-    $("selected-thumb").innerHTML = `<img src="${artwork.image_url}?v=${encodeURIComponent(artwork.created_at)}" alt="">`;
+    $("selected-thumb").innerHTML = `<img src="${artwork.image_url}" alt="">`;
     $("scale").value = artwork.scale;
     $("scale-output").value = `${artwork.scale}%`;
     $("opacity").value = artwork.opacity;
@@ -378,7 +379,8 @@ function renderSelectedArtwork() {
 async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
   if (!artworkId) return;
   try {
-    state.selectedArtwork = await api(`/api/artworks/${encodeURIComponent(artworkId)}`);
+    state.selectedArtwork = state.artworks.find((artwork) => artwork.artwork_id === artworkId)
+      || await api(`/api/artworks/${encodeURIComponent(artworkId)}`);
     renderSelectedArtwork();
     if (restorePrompt) {
       $("prompt").value = state.selectedArtwork.prompt;
@@ -408,6 +410,7 @@ function scheduleTransformSave() {
     };
     try {
       state.selectedArtwork = await api(`/api/artworks/${state.selectedArtwork.artwork_id}`, { method: "PUT", body: JSON.stringify(body) });
+      state.artworks = state.artworks.map((artwork) => artwork.artwork_id === state.selectedArtwork.artwork_id ? state.selectedArtwork : artwork);
       renderSelectedArtwork();
     } catch (error) {
       setMessage("design-message", error.message, "error");
@@ -421,8 +424,8 @@ async function renderPreviews() {
   button.disabled = true;
   button.textContent = "正在合成…";
   try {
-    await api(`/api/artworks/${state.selectedArtwork.artwork_id}/previews`, { method: "POST", body: "{}" });
-    state.selectedArtwork = await api(`/api/artworks/${state.selectedArtwork.artwork_id}`);
+    state.selectedArtwork = await api(`/api/artworks/${state.selectedArtwork.artwork_id}/previews`, { method: "POST", body: "{}" });
+    state.artworks = state.artworks.map((artwork) => artwork.artwork_id === state.selectedArtwork.artwork_id ? state.selectedArtwork : artwork);
     renderSelectedArtwork();
     showToast("8 张场景预览已更新");
   } catch (error) {
@@ -438,12 +441,12 @@ async function renderOneScene(index) {
   const card = document.querySelector(`.scene-card[data-scene="${index}"]`);
   if (card) card.classList.add("rendering");
   try {
-    await api(`/api/artworks/${state.selectedArtwork.artwork_id}/previews/${index}`, { method: "POST", body: "{}" });
-    state.selectedArtwork = await api(`/api/artworks/${state.selectedArtwork.artwork_id}`);
+    state.selectedArtwork = await api(`/api/artworks/${state.selectedArtwork.artwork_id}/previews/${index}`, { method: "POST", body: "{}" });
+    state.artworks = state.artworks.map((artwork) => artwork.artwork_id === state.selectedArtwork.artwork_id ? state.selectedArtwork : artwork);
     renderSelectedArtwork();
     if ($("scene-dialog").open && state.openSceneIndex === index) {
       const url = getSceneUrl(state.selectedArtwork, index);
-      $("scene-large").src = `${url}${url.includes("?") ? "&" : "?"}view=${Date.now()}`;
+      $("scene-large").src = url;
       $("scene-caption").textContent = `${String(index).padStart(2, "0")} · ${state.template.scenes[index - 1].name} · 成品预览`;
     }
     showToast(`场景 ${String(index).padStart(2, "0")} 已重新渲染`);
@@ -581,7 +584,7 @@ function renderArtworks() {
   const grid = $("artwork-grid");
   grid.innerHTML = visible.map((artwork) => `
     <article class="artwork-card">
-      <img class="art-thumb" src="${artwork.image_url}?v=${encodeURIComponent(artwork.created_at)}" alt="${escapeHtml(artwork.title)}" data-open-artwork="${escapeHtml(artwork.artwork_id)}">
+      <img class="art-thumb" src="${artwork.image_url}" alt="${escapeHtml(artwork.title)}" data-open-artwork="${escapeHtml(artwork.artwork_id)}">
       <div class="art-body"><h3>${escapeHtml(artwork.title || "未命名作品")}</h3>
         <p>${escapeHtml(artwork.prompt)}</p>
         <div class="art-meta"><span>${escapeHtml(artwork.model)}</span><span>${escapeHtml(new Date(artwork.created_at).toLocaleDateString("zh-CN"))}</span></div>
