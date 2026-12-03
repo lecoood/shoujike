@@ -109,21 +109,22 @@ class PrintWorkflowTests(unittest.TestCase):
                 self.assertEqual(exported.info["dpi"], (500.0, 500.0))
 
     def test_fit_without_cropping_preserves_source_content_and_fills_both_canvas_ratios(self):
-        source = Image.new("RGBA", (300, 600), (20, 40, 60, 255))
+        source = Image.new("RGBA", (300, 450), (20, 40, 60, 255))
         draw = ImageDraw.Draw(source)
         draw.rectangle((140, 5, 160, 25), fill=(255, 0, 0, 255))
-        draw.rectangle((140, 575, 160, 595), fill=(0, 255, 0, 255))
-        draw.rectangle((5, 290, 25, 310), fill=(0, 0, 255, 255))
-        draw.rectangle((275, 290, 295, 310), fill=(255, 255, 0, 255))
+        draw.rectangle((140, 425, 160, 445), fill=(0, 255, 0, 255))
+        draw.rectangle((5, 215, 25, 235), fill=(0, 0, 255, 255))
+        draw.rectangle((275, 215, 295, 235), fill=(255, 255, 0, 255))
 
         composition = fit_without_cropping(source, (1132, 2264))
-        mockup = app.fit_mockup_canvas(source)
+        mockup = app.fit_mockup_canvas(Image.new("RGBA", (300, 600), (20, 40, 60, 255)))
         self.assertEqual(composition.size, (1132, 2264))
         self.assertEqual(mockup.size, (1575, 3150))
-        self.assertEqual(composition.getpixel((566, 57)), (255, 0, 0, 255))
-        self.assertEqual(composition.getpixel((566, 2207)), (0, 255, 0, 255))
+        self.assertEqual(composition.getpixel((566, 343)), (255, 0, 0, 255))
+        self.assertEqual(composition.getpixel((566, 1921)), (0, 255, 0, 255))
         self.assertEqual(composition.getpixel((57, 1132)), (0, 0, 255, 255))
         self.assertEqual(composition.getpixel((1075, 1132)), (255, 255, 0, 255))
+        self.assertEqual(composition.getpixel((566, 1))[3], 255)
 
     def test_template_overlay_shows_estimated_print_and_subject_safe_areas(self):
         overlay = app.build_template_overlay()
