@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import io
 import re
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -9,7 +11,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from psd_tools import PSDImage
 
 from model_providers import infer_provider_type
@@ -36,6 +38,7 @@ MOCKUP_HEIGHT = 3150
 TEMPLATE_REFERENCE = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
 PRINTABLE_AREA_MASK = APP_ROOT / "assets" / "templates" / "printable_area_1132x2264.png"
 SUBJECT_SAFE_AREA_MASK = APP_ROOT / "assets" / "templates" / "subject_safe_area_1132x2264.png"
+CUSTOMER_IMAGE_BUDGET_RMB = 2.0
 AUTO_PALETTE_GUIDANCE = (
     "遵循指定颜色；未指定时按主体、风格和氛围自动配色，区分背景、主体与点缀，保持适合手机壳印花的层次。"
 )
@@ -60,6 +63,19 @@ class ModelProfile:
     base_url: str
     model: str
     provider_type: str = "openai_images"
+
+
+@dataclass
+class RepairProfile:
+    profile_id: str
+    name: str
+    base_url: str
+    model: str
+    estimated_cost_rmb: float
+
+
+_SUBJECT_SEGMENTER = None
+_SUBJECT_SEGMENTER_LOCK = threading.Lock()
 
 
 def model_profile_from_data(value: dict[str, Any]) -> ModelProfile:
@@ -89,6 +105,10 @@ class Artwork:
     x_offset: int = 0
     y_offset: int = 0
     provider_type: str = "openai_images"
+    source_type: str = "generated"
+    validation_status: str = "not_required"
+    customer_intake_id: str = ""
+    repair_cost_rmb: float = 0.0
 
 
 def load_json(path: Path, default: Any) -> Any:
@@ -182,6 +202,174 @@ def mirror_extend_to_canvas(
         border_mode,
     )
     return Image.fromarray(extended, "RGBA")
+
+
+def segment_customer_subject(image: Image.Image) -> tuple[Image.Image, tuple[int, int, int, int], float]:
+    global _SUBJECT_SEGMENTER
+    source = ImageOps.exif_transpose(image).convert("RGBA")
+    source_alpha = source.getchannel("A")
+    alpha_min, alpha_max = source_alpha.getextrema()
+    if alpha_min < 250 and alpha_max > 0:
+        subject_mask = source_alpha
+    else:
+        try:
+            from rembg import new_session, remove
+        except ImportError as exc:
+            raise RuntimeError("客户来图主体分割组件未安装，请安装 requirements-web.txt 中的 rembg 依赖。") from exc
+        with _SUBJECT_SEGMENTER_LOCK:
+            if _SUBJECT_SEGMENTER is None:
+                _SUBJECT_SEGMENTER = new_session("u2net")
+            session = _SUBJECT_SEGMENTER
+            mask_result = remove(source, session=session, only_mask=True)
+        if isinstance(mask_result, Image.Image):
+            subject_mask = mask_result.convert("L")
+        else:
+            subject_mask = Image.open(io.BytesIO(mask_result)).convert("L")
+        if subject_mask.size != source.size:
+            subject_mask = subject_mask.resize(source.size, Image.Resampling.BILINEAR)
+
+    mask_pixels = np.asarray(subject_mask.convert("L"))
+    binary = (mask_pixels >= 64).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    minimum_component = max(16, round(source.width * source.height * 0.00015))
+    kept = np.zeros_like(binary)
+    for component in range(1, count):
+        if stats[component, cv2.CC_STAT_AREA] >= minimum_component:
+            kept[labels == component] = 1
+    ys, xs = np.where(kept > 0)
+    if not len(xs):
+        raise ValueError("无法从客户图片中识别主体，请更换主体清晰、背景对比明显的图片。")
+    coverage = float(np.count_nonzero(kept)) / float(source.width * source.height)
+    if coverage < 0.001 or coverage > 0.92:
+        raise ValueError("主体分割置信范围异常，未生成可交付作品。请更换主体与背景区分更清楚的图片。")
+    bounds = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    mask = Image.fromarray((kept * 255).astype(np.uint8), "L")
+    return mask, bounds, coverage
+
+
+def compose_customer_subject(
+    source: Image.Image,
+    subject_mask: Image.Image,
+    subject_bounds: tuple[int, int, int, int],
+) -> tuple[Image.Image, Image.Image]:
+    source = ImageOps.exif_transpose(source).convert("RGBA")
+    if source.getchannel("A").getextrema()[0] < 250:
+        opaque_backplate = Image.new("RGBA", source.size, (245, 245, 245, 255))
+        opaque_backplate.alpha_composite(source)
+        source = opaque_backplate
+    work_size = (COMPOSITION_WIDTH, COMPOSITION_HEIGHT)
+    background = fit_without_cropping(source, work_size)
+
+    background_pixels = np.asarray(background.convert("RGB"))
+    source_mask = subject_mask.convert("L")
+    fitted_mask = ImageOps.contain(source_mask, work_size, method=Image.Resampling.NEAREST)
+    left = (COMPOSITION_WIDTH - fitted_mask.width) // 2
+    top = (COMPOSITION_HEIGHT - fitted_mask.height) // 2
+    old_mask = np.zeros((COMPOSITION_HEIGHT, COMPOSITION_WIDTH), dtype=np.uint8)
+    old_mask[top:top + fitted_mask.height, left:left + fitted_mask.width] = np.asarray(fitted_mask)
+    inpaint_mask = cv2.dilate(old_mask, np.ones((19, 19), dtype=np.uint8))
+    clean_background = cv2.inpaint(background_pixels, inpaint_mask, 12, cv2.INPAINT_TELEA)
+    background = Image.fromarray(clean_background, "RGB").convert("RGBA")
+
+    left_bound, top_bound, right_bound, bottom_bound = subject_bounds
+    subject = source.crop((left_bound, top_bound, right_bound, bottom_bound))
+    mask_crop = subject_mask.crop(subject_bounds).convert("L")
+    subject.putalpha(mask_crop)
+
+    with Image.open(SUBJECT_SAFE_AREA_MASK) as safe_image:
+        safe_mask = np.asarray(
+            safe_image.convert("L").resize(work_size, Image.Resampling.NEAREST)
+        ) > 0
+    safe_y, safe_x = np.where(safe_mask)
+    safe_left, safe_right = int(safe_x.min()), int(safe_x.max()) + 1
+    safe_top, safe_bottom = int(safe_y.min()), int(safe_y.max()) + 1
+    max_width = min(
+        safe_right - safe_left,
+        round(COMPOSITION_WIDTH * 0.66),
+    )
+    max_height = min(
+        safe_bottom - safe_top,
+        round(COMPOSITION_HEIGHT * 0.33),
+    )
+    fit_scale = min(
+        max_width / subject.width,
+        max_height / subject.height,
+    )
+    scaled_size = (max(1, round(subject.width * fit_scale)), max(1, round(subject.height * fit_scale)))
+    subject = subject.resize(scaled_size, Image.Resampling.LANCZOS)
+
+    subject_alpha = np.asarray(subject.getchannel("A"))
+    subject_binary = (subject_alpha >= 64).astype(np.uint8)
+    target_center_x = COMPOSITION_WIDTH // 2
+    target_center_y = round(COMPOSITION_HEIGHT * 0.675)
+    subject_left = target_center_x - subject.width // 2
+    subject_top = target_center_y - subject.height // 2
+    for _ in range(40):
+        if subject_left < 0 or subject_top < 0 or subject_left + subject.width > COMPOSITION_WIDTH or subject_top + subject.height > COMPOSITION_HEIGHT:
+            fit_scale *= 0.96
+        else:
+            placed = np.zeros_like(safe_mask)
+            placed[
+                subject_top:subject_top + subject.height,
+                subject_left:subject_left + subject.width,
+            ] = subject_binary
+            if not np.any((placed > 0) & ~safe_mask):
+                break
+            fit_scale *= 0.96
+        scaled_size = (max(1, round(subject.width * 0.96)), max(1, round(subject.height * 0.96)))
+        subject = subject.resize(scaled_size, Image.Resampling.LANCZOS)
+        subject_binary = (np.asarray(subject.getchannel("A")) >= 64).astype(np.uint8)
+        subject_left = target_center_x - subject.width // 2
+        subject_top = target_center_y - subject.height // 2
+    else:
+        raise ValueError("主体无法完整放入黄色安全区域，未继续修整。")
+
+    background.alpha_composite(subject, (subject_left, subject_top))
+    keep_mask = Image.new("L", work_size, 0)
+    keep_mask.paste(subject.getchannel("A"), (subject_left, subject_top))
+    keep_mask = keep_mask.filter(ImageFilter.MaxFilter(15))
+    return background, keep_mask
+
+
+def validate_customer_image(
+    image: Image.Image,
+    safe_mask_path: Path = SUBJECT_SAFE_AREA_MASK,
+    outside_tolerance: float = 0.003,
+) -> tuple[bool, dict[str, Any], Image.Image]:
+    image = fit_without_cropping(
+        ImageOps.exif_transpose(image).convert("RGBA"),
+        (COMPOSITION_WIDTH, COMPOSITION_HEIGHT),
+    )
+    subject_mask, bounds, confidence = segment_customer_subject(image)
+    subject = np.asarray(subject_mask) > 127
+    with Image.open(safe_mask_path) as safe_image:
+        safe = np.asarray(
+            safe_image.convert("L").resize((COMPOSITION_WIDTH, COMPOSITION_HEIGHT), Image.Resampling.NEAREST)
+        ) > 0
+    total = int(np.count_nonzero(subject))
+    outside = int(np.count_nonzero(subject & ~safe))
+    outside_ratio = outside / max(total, 1)
+    left, top, right, bottom = bounds
+    within_size_cap = (
+        right - left <= round(COMPOSITION_WIDTH * 0.70)
+        and bottom - top <= round(COMPOSITION_HEIGHT * 0.35)
+    )
+    result = {
+        "subject_bounds": [left, top, right, bottom],
+        "subject_coverage": confidence,
+        "outside_safe_ratio": outside_ratio,
+        "within_size_cap": within_size_cap,
+    }
+    return outside_ratio <= outside_tolerance and within_size_cap, result, subject_mask
+
+
+def customer_subject_is_safe(
+    image: Image.Image,
+    safe_mask_path: Path = SUBJECT_SAFE_AREA_MASK,
+    outside_tolerance: float = 0.003,
+) -> tuple[bool, dict[str, Any]]:
+    passed, details, _ = validate_customer_image(image, safe_mask_path, outside_tolerance)
+    return passed, details
 
 
 def build_template_overlay() -> Image.Image:

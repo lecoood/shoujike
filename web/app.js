@@ -1,5 +1,6 @@
 const state = {
   profiles: [],
+  repairProfile: null,
   providers: [],
   template: null,
   artworks: [],
@@ -16,9 +17,14 @@ const state = {
 const $ = (id) => document.getElementById(id);
 
 async function api(path, options = {}) {
+  const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
+  const headers = { ...options.headers };
+  if (options.body && !isFormData && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
   const response = await fetch(path, {
     ...options,
-    headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers },
+    headers,
   });
   const type = response.headers.get("content-type") || "";
   const payload = type.includes("application/json") ? await response.json() : null;
@@ -274,6 +280,110 @@ async function testConnection() {
   }
 }
 
+function fillRepairModelForm(profile) {
+  state.repairProfile = profile || null;
+  $("repair-profile-name").value = profile?.name || "";
+  $("repair-base-url").value = profile?.base_url || "";
+  $("repair-model-id").value = profile?.model || "";
+  $("repair-api-key").value = "";
+  $("repair-api-key").placeholder = profile?.has_api_key ? "已保存。留空以保留当前 Key" : "填写修图模型 API Key";
+  $("repair-cost").value = profile?.estimated_cost_rmb ?? 0.5;
+  $("repair-key-state").classList.toggle("saved", Boolean(profile?.has_api_key));
+  $("repair-key-state").querySelector("span").textContent = profile?.has_api_key ? "API Key 已保存" : "未保存 API Key";
+}
+
+async function saveRepairModel(showNotice = true) {
+  const payload = {
+    profile_id: state.repairProfile?.profile_id || createProfileId(),
+    name: $("repair-profile-name").value.trim(),
+    base_url: $("repair-base-url").value.trim(),
+    model: $("repair-model-id").value.trim(),
+    estimated_cost_rmb: Number($("repair-cost").value),
+    api_key: $("repair-api-key").value.trim(),
+  };
+  const result = await api("/api/repair-model", { method: "PUT", body: JSON.stringify(payload) });
+  fillRepairModelForm(result.profile);
+  if (showNotice) setMessage("repair-model-message", "修图模型配置已保存，API Key 保存在本机。", "success");
+  return result.profile;
+}
+
+async function saveRepairModelFromButton() {
+  const button = $("save-repair-model");
+  button.disabled = true;
+  try {
+    await saveRepairModel();
+    showToast("修图模型配置已保存");
+  } catch (error) {
+    setMessage("repair-model-message", error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function testRepairModel() {
+  const button = $("test-repair-model");
+  button.disabled = true;
+  try {
+    await saveRepairModel(false);
+    setMessage("repair-model-message", "正在检查模型目录和图片编辑路由，不会发送图片。", "");
+    const result = await api("/api/repair-model/test", { method: "POST" });
+    setMessage("repair-model-message", result.message, result.ok ? "success" : "error");
+  } catch (error) {
+    setMessage("repair-model-message", error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function deleteRepairModel() {
+  if (!state.repairProfile) return;
+  try {
+    await api("/api/repair-model", { method: "PUT", body: JSON.stringify({ enabled: false }) });
+    fillRepairModelForm(null);
+    setMessage("repair-model-message", "修图模型配置已删除。", "success");
+  } catch (error) {
+    setMessage("repair-model-message", error.message, "error");
+  }
+}
+
+async function submitCustomerImage() {
+  const file = $("customer-image").files?.[0];
+  if (!file) {
+    setMessage("customer-image-message", "请先选择客户图片。", "error");
+    return;
+  }
+  const button = $("process-customer-image");
+  button.disabled = true;
+  setMessage("customer-image-message", "正在上传原图并创建主体识别任务。", "");
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  formData.append("description", $("customer-description").value.trim());
+  try {
+    const result = await api("/api/customer-images", { method: "POST", body: formData });
+    upsertGenerationJob({
+      job_id: result.job_id,
+      job_type: "customer_image",
+      intake_id: result.intake_id,
+      title: `客户来图 · ${file.name}`,
+      status: result.status,
+      stage: "queued",
+      progress: 0,
+      spent_rmb: 0,
+      budget_rmb: 2,
+      attempt: 0,
+      message: "来图已保存，等待主体识别。",
+      artwork_id: "",
+      created_at: new Date().toISOString(),
+    });
+    setMessage("customer-image-message", "原图已保存，自动识别与安全检查已排队。", "success");
+    startGenerationPolling();
+  } catch (error) {
+    setMessage("customer-image-message", error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function activateSelectedProfile() {
   const profileId = $("profile").value;
   if (!profileId) return;
@@ -462,11 +572,18 @@ async function renderOneScene(index) {
 }
 
 function generationStatusLabel(job) {
-  if (job.status === "queued") return "排队中";
-  if (job.status === "succeeded") return "已完成";
-  if (job.status === "failed") return "失败";
-  if (job.stage === "rendering_previews") return "合成场景";
-  return "正在生图";
+  if (job.status === "queued") return "\u6392\u961f\u4e2d";
+  if (job.status === "succeeded") return "\u5df2\u5b8c\u6210";
+  if (job.status === "failed") return "\u5931\u8d25";
+  const stages = {
+    segmenting: "\u8bc6\u522b\u4e3b\u4f53",
+    editing: "AI \u4fee\u6574",
+    validating: "\u5b89\u5168\u533a\u6821\u9a8c",
+    rendering_previews: "\u751f\u6210\u5370\u5237\u7a3f\u4e0e\u573a\u666f\u56fe",
+  };
+  if (job.job_type === "customer_image") return stages[job.stage] || "\u6765\u56fe\u5904\u7406\u4e2d";
+  if (job.stage === "rendering_previews") return "\u5408\u6210\u573a\u666f";
+  return "\u6b63\u5728\u751f\u56fe";
 }
 
 function renderGenerationJobs() {
@@ -476,15 +593,26 @@ function renderGenerationJobs() {
   container.innerHTML = jobs.map((job) => {
     const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
     const terminal = job.status === "succeeded" || job.status === "failed";
-    const message = job.status === "failed" ? (job.message || "任务失败。") : (job.message || "等待处理…");
+    const message = job.message || (job.status === "failed" ? "\u4efb\u52a1\u5931\u8d25\u3002" : "\u7b49\u5f85\u5904\u7406\u2026");
+    const customer = job.job_type === "customer_image";
+    const budget = Number(job.budget_rmb ?? 2);
+    const spent = Number(job.spent_rmb || 0);
+    const costLabel = customer ? `<div class="job-cost">\u4fee\u6574 ${Number(job.attempt || 0)} \u8f6e \u00b7 \u00a5${spent.toFixed(2)} / \u00a5${budget.toFixed(2)}</div>` : "";
+    const validation = customer && job.validation && Object.keys(job.validation).length
+      ? `<div class="job-cost">\u5b89\u5168\u533a\u5916\u4e3b\u4f53 ${((Number(job.validation.outside_safe_ratio) || 0) * 100).toFixed(2)}% \u00b7 \u5c3a\u5bf8${job.validation.within_size_cap ? "\u901a\u8fc7" : "\u672a\u901a\u8fc7"}</div>`
+      : "";
     const openArtwork = job.status === "succeeded" && job.artwork_id
-      ? `<button class="button-secondary small-button" data-open-generated-artwork="${escapeHtml(job.artwork_id)}">打开作品</button>`
+      ? `<button class="button-secondary small-button" data-open-generated-artwork="${escapeHtml(job.artwork_id)}">\u6253\u5f00\u4f5c\u54c1</button>`
+      : "";
+    const openRecord = customer && job.intake_id
+      ? `<a class="job-record-link" href="/api/customer-images/${encodeURIComponent(job.intake_id)}" target="_blank" rel="noopener">查看处理记录</a>`
       : "";
     return `<article class="job-box generation-job ${job.status === "failed" ? "job-failed" : ""}">
-      <div class="job-top"><strong class="job-title">${escapeHtml(job.title || "印花生成任务")}</strong><span class="job-status">${generationStatusLabel(job)}${!terminal ? ` · ${progress}%` : ""}</span></div>
+      <div class="job-top"><strong class="job-title">${escapeHtml(job.title || "\u56fe\u7247\u751f\u6210\u4efb\u52a1")}</strong><span class="job-status">${generationStatusLabel(job)}${!terminal ? ` \u00b7 ${progress}%` : ""}</span></div>
       <div class="job-detail">${escapeHtml(message)}</div>
+      ${costLabel}${validation}
       <div class="progress-track"><i style="width:${progress}%"></i></div>
-      ${openArtwork}
+      ${openArtwork}${openRecord}
     </article>`;
   }).join("");
   container.querySelectorAll("[data-open-generated-artwork]").forEach((button) => {
@@ -508,7 +636,10 @@ async function applyGenerationUpdate(job) {
   const previous = upsertGenerationJob(job);
   if ((!previous || previous.status !== "succeeded") && job.status === "succeeded") {
     await loadArtworks();
-    showToast("图案已生成并保存到作品列表");
+    showToast(job.job_type === "customer_image" ? "\u5ba2\u6237\u6765\u56fe\u5df2\u901a\u8fc7\u6821\u9a8c\u5e76\u4fdd\u5b58\u5230\u4f5c\u54c1\u5217\u8868" : "\u56fe\u6848\u5df2\u751f\u6210\u5e76\u4fdd\u5b58\u5230\u4f5c\u54c1\u5217\u8868");
+  }
+  if ((!previous || previous.status !== "failed") && job.status === "failed" && job.job_type === "customer_image") {
+    setMessage("customer-image-message", `\u6765\u56fe\u5904\u7406\u5931\u8d25\uff0c\u539f\u56fe\u4e0e\u68c0\u67e5\u8bb0\u5f55\u5df2\u4fdd\u7559\u3002${job.message || ""}`, "error");
   }
 }
 
@@ -654,8 +785,8 @@ function showTemplateOverlay() {
 
 async function initialize() {
   try {
-    const [models, providers, template, artworks, draft, generationJobs] = await Promise.all([
-      api("/api/models"), api("/api/providers"), api("/api/templates"), api("/api/artworks"), api("/api/draft"), api("/api/generations"),
+    const [models, providers, template, artworks, draft, generationJobs, repairModel] = await Promise.all([
+      api("/api/models"), api("/api/providers"), api("/api/templates"), api("/api/artworks"), api("/api/draft"), api("/api/generations"), api("/api/repair-model"),
     ]);
     state.profiles = models.profiles;
     state.activeProfile = models.active_profile;
@@ -663,6 +794,7 @@ async function initialize() {
     state.template = template;
     state.artworks = artworks;
     state.generationJobs = generationJobs;
+    fillRepairModelForm(repairModel.profile);
     fillProviderTypes();
     fillModelPicker();
     $("style").innerHTML = template.styles.map((style) => `<option>${escapeHtml(style)}</option>`).join("");
@@ -700,6 +832,10 @@ $("provider-type").addEventListener("change", onProviderTypeChanged);
 $("profile-form").addEventListener("submit", saveProfile);
 $("delete-profile").addEventListener("click", deleteProfile);
 $("test-connection").addEventListener("click", testConnection);
+$("save-repair-model").addEventListener("click", saveRepairModelFromButton);
+$("test-repair-model").addEventListener("click", testRepairModel);
+$("delete-repair-model").addEventListener("click", deleteRepairModel);
+$("process-customer-image").addEventListener("click", submitCustomerImage);
 $("generate").addEventListener("click", createGeneration);
 $("render-all").addEventListener("click", renderPreviews);
 $("reuse-work").addEventListener("click", renderPreviews);

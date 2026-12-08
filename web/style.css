@@ -588,6 +588,26 @@ input[type=range]{width:100%;
 .generation-job.job-failed{border-color:#efd9d4;
   background:#fff8f6}
 .generation-job.job-failed .job-status{color:#ad4f43}
+.job-cost{font-size:8px;
+  line-height:1.4;
+  color:#718078;
+  margin:3px 0}
+.job-record-link{display:inline-block;
+  margin:7px 0 0 8px;
+  color:var(--teal);
+  font-size:8px;
+  text-decoration:underline}
+.repair-model-panel{grid-column:2}
+.customer-upload-card{margin-top:13px;
+  padding:12px;
+  border:1px solid #dfe9e3;
+  border-radius:7px;
+  background:#f7faf8}
+.customer-upload-card>strong{font-size:11px;
+  color:#35483f}
+.customer-upload-card>p{font-size:9px;
+  line-height:1.5;
+  color:#75837b}
 .job-top{display:flex;
   justify-content:space-between;
   gap:6px;
@@ -904,6 +924,7 @@ input[type=range]{width:100%;
 .properties-panel{grid-column:auto;
   display:block}
 .model-layout,.delivery-layout{grid-template-columns:1fr}
+.repair-model-panel{grid-column:1}
 .artwork-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 

@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
 import app
-from workbench_core import fit_without_cropping
+from workbench_core import fit_without_cropping, segment_customer_subject, validate_customer_image
 
 
 class PrintWorkflowTests(unittest.TestCase):
@@ -128,6 +128,29 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertEqual(composition.getpixel((57, 1132)), (0, 0, 255, 255))
         self.assertEqual(composition.getpixel((1075, 1132)), (255, 255, 0, 255))
         self.assertEqual(composition.getpixel((566, 1))[3], 255)
+
+    def test_customer_subject_validation_uses_transparency_and_safe_area_bounds(self):
+        image = Image.new("RGBA", (100, 200), (0, 0, 0, 0))
+        ImageDraw.Draw(image).rectangle((42, 125, 57, 150), fill=(220, 30, 40, 255))
+        mask, bounds, coverage = segment_customer_subject(image)
+        self.assertEqual(bounds, (42, 125, 58, 151))
+        self.assertGreater(coverage, 0)
+        self.assertEqual(mask.getbbox(), bounds)
+
+        safe_mask = np.zeros((2264, 1132), dtype=np.uint8)
+        safe_mask[1000:2200, 100:1032] = 255
+        with tempfile.TemporaryDirectory() as directory:
+            safe_path = Path(directory) / "safe.png"
+            Image.fromarray(safe_mask).save(safe_path)
+            passed, details, _ = validate_customer_image(image, safe_path)
+            self.assertTrue(passed, details)
+            self.assertTrue(details["within_size_cap"])
+
+            unsafe = Image.new("RGBA", (100, 200), (0, 0, 0, 0))
+            ImageDraw.Draw(unsafe).rectangle((40, 5, 60, 35), fill=(220, 30, 40, 255))
+            passed, details, _ = validate_customer_image(unsafe, safe_path)
+            self.assertFalse(passed)
+            self.assertGreater(details["outside_safe_ratio"], 0.003)
 
     def test_template_overlay_shows_estimated_print_and_subject_safe_areas(self):
         overlay = app.build_template_overlay()

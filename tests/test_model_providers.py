@@ -134,6 +134,27 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(image.size, (2, 2))
         self.assertEqual(post.call_args.args[0], "https://api.example.test/v1/images/generations")
 
+    def test_image_edit_mask_keeps_subject_opaque_and_background_editable(self):
+        encoded = base64.b64encode(tiny_png()).decode("ascii")
+        response = FakeResponse({"data": [{"b64_json": encoded}]})
+        image = Image.new("RGBA", (2, 2), (20, 30, 40, 255))
+        mask = Image.new("L", (2, 2), 0)
+        mask.putpixel((0, 0), 255)
+        with patch.object(providers.requests, "post", return_value=response) as post:
+            providers.edit_image(
+                "https://api.example.test/v1",
+                "edit-model",
+                "test-key",
+                "Preserve subject",
+                image,
+                mask,
+            )
+        mask_file = post.call_args.kwargs["files"]["mask"][1]
+        with Image.open(mask_file) as submitted_mask:
+            self.assertEqual(submitted_mask.mode, "RGBA")
+            self.assertEqual(submitted_mask.getpixel((0, 0))[3], 255)
+            self.assertEqual(submitted_mask.getpixel((1, 1))[3], 0)
+
     def test_api_errors_keep_provider_message_and_request_id(self):
         response = FakeResponse(
             {"error": {"code": "invalid_parameter", "message_zh": "无效尺寸", "request_id": "request-1"}},

@@ -192,6 +192,213 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         catalog.assert_called_once()
         generate.assert_not_called()
 
+    def test_customer_repair_profile_is_separate_and_key_is_not_returned(self):
+        saved = self.request(
+            "PUT",
+            "/api/repair-model",
+            json={
+                "profile_id": "repair-test",
+                "name": "Repair image model",
+                "base_url": "https://repair.example.test/v1",
+                "model": "image-edit-model",
+                "estimated_cost_rmb": 0.5,
+                "api_key": "repair-secret",
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        profile = saved.json()["profile"]
+        self.assertTrue(profile["has_api_key"])
+        self.assertNotIn("api_key", profile)
+        self.assertEqual(profile["profile_id"], "repair-test")
+        self.assertEqual(self.keys["customer-image-repair:repair-test"], "repair-secret")
+        public = self.request("GET", "/api/repair-model").json()["profile"]
+        self.assertEqual(public["model"], "image-edit-model")
+        self.assertNotIn("repair-secret", json.dumps(public))
+
+    def test_repair_model_test_checks_catalog_and_route_without_editing_an_image(self):
+        self.request(
+            "PUT",
+            "/api/repair-model",
+            json={
+                "profile_id": "repair-probe",
+                "name": "Repair image model",
+                "base_url": "https://repair.example.test/v1",
+                "model": "image-edit-model",
+                "estimated_cost_rmb": 0.5,
+                "api_key": "repair-secret",
+            },
+        )
+        catalog = Mock(ok=True, status_code=200)
+        catalog.json.return_value = {"data": [{"id": "image-edit-model"}]}
+        with patch.object(web_server, "_fetch_model_catalog", return_value=catalog), \
+             patch.object(web_server, "probe_image_edit_endpoint", return_value=(True, "edit route available")) as probe, \
+             patch.object(web_server, "edit_image") as edit:
+            response = self.request("POST", "/api/repair-model/test")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["ok"])
+        probe.assert_called_once()
+        edit.assert_not_called()
+
+    def test_customer_upload_preserves_original_and_failed_diagnostics_without_creating_artwork(self):
+        self.request(
+            "PUT",
+            "/api/repair-model",
+            json={
+                "profile_id": "repair-upload",
+                "name": "Repair image model",
+                "base_url": "https://repair.example.test/v1",
+                "model": "image-edit-model",
+                "estimated_cost_rmb": 0.5,
+                "api_key": "repair-secret",
+            },
+        )
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (96, 96), (120, 80, 40)).save(image_buffer, format="PNG")
+        with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+            response = self.request(
+                "POST",
+                "/api/customer-images",
+                files={"file": ("customer.png", image_buffer.getvalue(), "image/png")},
+                data={"description": "keep the main subject"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        task = response.json()
+        intake_folder = web_server.PROJECT_DIR / f"intake_{task['intake_id']}"
+        self.assertTrue((intake_folder / "original_upload").is_file())
+        with patch.object(web_server, "segment_customer_subject", side_effect=RuntimeError("mock segmentation failure")):
+            web_server._run_customer_image_job(
+                task["job_id"],
+                web_server.RepairProfile("repair-upload", "Repair image model", "https://repair.example.test/v1", "image-edit-model", 0.5),
+                "repair-secret",
+            )
+        processing = json.loads((intake_folder / "processing.json").read_text(encoding="utf-8"))
+        self.assertEqual(processing["status"], "failed")
+        self.assertIn("mock segmentation failure", processing["message"])
+        self.assertTrue((intake_folder / "original_upload").is_file())
+        self.assertEqual(web_server._all_artworks(), [])
+
+    def test_customer_repair_retries_within_budget_then_saves_validated_artwork(self):
+        self.request(
+            "PUT",
+            "/api/repair-model",
+            json={
+                "profile_id": "repair-success",
+                "name": "Repair image model",
+                "base_url": "https://repair.example.test/v1",
+                "model": "image-edit-model",
+                "estimated_cost_rmb": 0.5,
+                "api_key": "repair-secret",
+            },
+        )
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (96, 96), (120, 80, 40)).save(image_buffer, format="PNG")
+        with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+            response = self.request(
+                "POST",
+                "/api/customer-images",
+                files={"file": ("customer.png", image_buffer.getvalue(), "image/png")},
+                data={"description": "keep the main subject"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        task = response.json()
+        prepared = Image.new("RGBA", (1132, 2264), (230, 220, 210, 255))
+        keep_mask = Image.new("L", prepared.size, 0)
+        keep_mask.paste(255, (350, 1400, 780, 1950))
+        failed_validation = {"outside_safe_ratio": 0.08, "within_size_cap": False, "subject_bounds": [0, 0, 900, 900]}
+        passed_validation = {"outside_safe_ratio": 0.0, "within_size_cap": True, "subject_bounds": [350, 1400, 780, 1950]}
+        validation_results = [
+            (False, failed_validation, keep_mask),
+            (True, passed_validation, keep_mask),
+        ]
+        edit_results = [(prepared.copy(), 0.4), (prepared.copy(), 0.6)]
+        with patch.object(web_server, "segment_customer_subject", return_value=(keep_mask, (350, 1400, 780, 1950), 0.12)), \
+             patch.object(web_server, "compose_customer_subject", return_value=(prepared.copy(), keep_mask)), \
+             patch.object(web_server, "validate_customer_image", side_effect=validation_results), \
+             patch("web_server.edit_image", side_effect=edit_results) as edit, \
+             patch.object(web_server, "_render_artwork_scene"):
+            web_server._run_customer_image_job(
+                task["job_id"],
+                web_server.RepairProfile("repair-success", "Repair image model", "https://repair.example.test/v1", "image-edit-model", 0.5),
+                "repair-secret",
+            )
+        result = self.request("GET", f"/api/generations/{task['job_id']}").json()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["attempt"], 2)
+        self.assertAlmostEqual(result["spent_rmb"], 1.0)
+        self.assertEqual(len(result["attempt_log"]), 2)
+        self.assertEqual(edit.call_count, 2)
+        artwork = web_server._load_artwork(result["artwork_id"])
+        self.assertEqual(artwork.source_type, "customer_upload")
+        self.assertEqual(artwork.validation_status, "passed")
+        self.assertEqual(len(web_server._all_artworks()), 1)
+
+    def test_customer_repair_stops_before_next_attempt_when_remaining_budget_is_too_low(self):
+        self.request(
+            "PUT",
+            "/api/repair-model",
+            json={
+                "profile_id": "repair-budget",
+                "name": "Repair image model",
+                "base_url": "https://repair.example.test/v1",
+                "model": "image-edit-model",
+                "estimated_cost_rmb": 1.0,
+                "api_key": "repair-secret",
+            },
+        )
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (96, 96), (120, 80, 40)).save(image_buffer, format="PNG")
+        with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+            response = self.request(
+                "POST",
+                "/api/customer-images",
+                files={"file": ("customer.png", image_buffer.getvalue(), "image/png")},
+                data={"description": "keep the main subject"},
+            )
+        task = response.json()
+        prepared = Image.new("RGBA", (1132, 2264), (230, 220, 210, 255))
+        keep_mask = Image.new("L", prepared.size, 0)
+        keep_mask.paste(255, (350, 1400, 780, 1950))
+        failed_validation = {"outside_safe_ratio": 0.08, "within_size_cap": False, "subject_bounds": [0, 0, 900, 900]}
+        with patch.object(web_server, "segment_customer_subject", return_value=(keep_mask, (350, 1400, 780, 1950), 0.12)), \
+             patch.object(web_server, "compose_customer_subject", return_value=(prepared.copy(), keep_mask)), \
+             patch.object(web_server, "validate_customer_image", return_value=(False, failed_validation, keep_mask)), \
+             patch("web_server.edit_image", return_value=(prepared.copy(), 1.5)) as edit:
+            web_server._run_customer_image_job(
+                task["job_id"],
+                web_server.RepairProfile("repair-budget", "Repair image model", "https://repair.example.test/v1", "image-edit-model", 1.0),
+                "repair-secret",
+            )
+        result = self.request("GET", f"/api/generations/{task['job_id']}").json()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["attempt"], 1)
+        self.assertAlmostEqual(result["spent_rmb"], 1.5)
+        self.assertEqual(edit.call_count, 1)
+        self.assertIn("剩余预算", result["message"])
+        self.assertEqual(web_server._all_artworks(), [])
+
+    def test_customer_artwork_export_is_blocked_without_passed_validation(self):
+        artwork = web_server.Artwork(
+            "unsafe", "Unsafe upload", "", "repair", "edit-model", "template", "repair", [], "full", "now", "",
+            source_type="customer_upload", validation_status="failed",
+        )
+        with self.assertRaisesRegex(ValueError, "禁止导出"):
+            web_server._create_delivery(artwork, "TEST-UNSAFE")
+
+    def test_customer_artwork_export_rechecks_the_current_transformed_print_canvas(self):
+        artwork_folder = web_server.PROJECT_DIR / "customer-transform"
+        artwork_folder.mkdir(parents=True, exist_ok=True)
+        image_path = artwork_folder / "artwork.png"
+        Image.new("RGBA", (1132, 2264), (200, 20, 20, 255)).save(image_path)
+        artwork = web_server.Artwork(
+            "customer-transform", "Transformed upload", "", "repair", "edit-model", "template", "repair", [], "full", "now", str(image_path),
+            scale=200, source_type="customer_upload", validation_status="passed",
+        )
+        with patch.object(web_server, "validate_customer_image", return_value=(False, {"within_size_cap": False}, Image.new("L", (1132, 2264), 0))) as validate:
+            with self.assertRaisesRegex(ValueError, "变换后未通过"):
+                web_server._create_delivery(artwork, "TEST-TRANSFORM")
+        validate.assert_called_once()
+        self.assertFalse((web_server.EXPORT_DIR / "TEST-TRANSFORM").exists())
+
     def test_legacy_settings_key_moves_to_credential_store_before_api_response(self):
         settings_path = web_server.SETTINGS_PATH
         settings_path.parent.mkdir(parents=True, exist_ok=True)

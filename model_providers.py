@@ -73,6 +73,15 @@ def openai_image_url(base_url: str) -> str:
     return base + "/images/generations"
 
 
+def openai_image_edit_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/images/edits"):
+        return base
+    if not urlparse(base).path.rstrip("/").endswith("/v1"):
+        base += "/v1"
+    return base + "/images/edits"
+
+
 def model_catalog_url(base_url: str) -> str:
     base = base_url.strip().rstrip("/")
     if base.endswith("/models"):
@@ -333,3 +342,74 @@ def generate_image(provider_type: str, base_url: str, model: str, api_key: str, 
             raise ValueError("Kling 提交响应没有 data.task_id。")
         return _poll_task(tokenhub_url(base_url, "wand/kling-image/tasks"), headers, task_id, provider_type)
     raise ValueError(f"不支持的图片接口类型：{provider_type}")
+
+
+def edit_image(
+    base_url: str,
+    model: str,
+    api_key: str,
+    prompt: str,
+    image: Image.Image,
+    mask: Image.Image,
+) -> tuple[Image.Image, float | None]:
+    endpoint = openai_image_edit_url(base_url)
+    image_buffer = BytesIO()
+    mask_buffer = BytesIO()
+    image.convert("RGBA").save(image_buffer, format="PNG")
+    # OpenAI-compatible edit APIs treat transparent mask pixels as editable.
+    # The input mask is white over the protected subject and black on the background.
+    mask_alpha = mask.convert("L")
+    protected_mask = Image.new("RGBA", mask_alpha.size, (255, 255, 255, 0))
+    protected_mask.putalpha(mask_alpha)
+    protected_mask.save(mask_buffer, format="PNG")
+    image_buffer.seek(0)
+    mask_buffer.seek(0)
+    response = requests.post(
+        endpoint,
+        headers={"Authorization": f"Bearer {api_key}"},
+        data={"model": model, "prompt": prompt, "size": "auto"},
+        files={
+            "image": ("customer-artwork.png", image_buffer, "image/png"),
+            "mask": ("subject-mask.png", mask_buffer, "image/png"),
+        },
+        timeout=(15, 240),
+    )
+    if not response.ok:
+        raise ValueError(format_api_error(response))
+    payload = _check_response(response)
+    edited = _image_from_response(payload)
+    if edited is None:
+        raise ValueError("图片编辑接口已响应，但没有返回可读取的图片。")
+
+    actual_cost = payload.get("cost_rmb")
+    usage = payload.get("usage")
+    if actual_cost is None and isinstance(usage, dict):
+        actual_cost = usage.get("cost_rmb")
+        if actual_cost is None and str(usage.get("currency", "")).upper() in {"CNY", "RMB"}:
+            actual_cost = usage.get("cost")
+    if actual_cost is None:
+        billing = payload.get("billing")
+        if isinstance(billing, dict) and str(billing.get("currency", "")).upper() in {"CNY", "RMB"}:
+            actual_cost = billing.get("amount")
+    try:
+        parsed_cost = max(0.0, float(actual_cost)) if actual_cost is not None else None
+    except (TypeError, ValueError):
+        parsed_cost = None
+    return edited, parsed_cost
+
+
+def probe_image_edit_endpoint(base_url: str, api_key: str) -> tuple[bool, str]:
+    endpoint = openai_image_edit_url(base_url)
+    try:
+        response = requests.options(
+            endpoint,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=12,
+        )
+    except requests.RequestException as exc:
+        return False, f"无法探测图片编辑路由：{exc}"
+    if response.status_code in {404, 410}:
+        return False, f"服务未提供兼容的图片编辑路由（HTTP {response.status_code}）。"
+    if response.status_code >= 500:
+        return False, f"图片编辑路由探测失败：HTTP {response.status_code}。"
+    return True, f"图片编辑路由可访问（HTTP {response.status_code}）。未发送图片，也未产生修图费用。"

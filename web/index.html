@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261203.8">
-  <script defer src="/static/app.js?v=20261203.10"></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261208.2">
+  <script defer src="/static/app.js?v=20261208.2"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -67,6 +67,14 @@
             <div class="field"><label for="profile">图像模型</label><select id="profile"><option value="">请选择模型配置</option></select></div>
             <div class="prompt-note"><span>i</span><span>未指定主体位置时，主图默认避开顶部约 35% 的摄像头区域，背景仍可铺满；明确指定位置时按描述生成。可在描述中指定颜色，未指定时模型会自动搭配。模型不会绘制刀模或手机壳样机。</span></div>
             <button class="button-primary full-button" id="generate">✦　生成印花图案</button>
+            <div class="customer-upload-card">
+              <strong>客户来图定制</strong>
+              <p>上传客户图片，自动识别主体、缩入黄色安全区并修整背景。单张修整预算 ¥2。</p>
+              <div class="field"><label for="customer-image">客户图片</label><input id="customer-image" type="file" accept="image/jpeg,image/png,image/webp,image/tiff,.tif,.tiff"></div>
+              <div class="field"><label for="customer-description">可选修整要求</label><input id="customer-description" maxlength="1200" placeholder="例如：保留汽车主体，背景改为夜间赛道"></div>
+              <button class="button-secondary full-button" id="process-customer-image">上传并自动修整</button>
+              <div class="form-message" id="customer-image-message" role="status"></div>
+            </div>
             <div class="generation-jobs hidden" id="generation-jobs" aria-live="polite"></div>
             <div class="form-message" id="design-message" role="status"></div>
           </section>
@@ -121,6 +129,18 @@
               <div class="form-message" id="model-message" role="status"></div>
             </form>
             <div class="connection-explainer"><strong>连通性测试的范围</strong><p>只访问服务提供的模型目录接口，检查地址、鉴权和当前模型是否可见。测试不会生成图片，也不代表图片生成接口一定可用。</p></div>
+          </section>
+          <section class="panel model-form-panel repair-model-panel">
+            <div class="panel-heading"><div><span class="step">03</span><h2>客户来图修图模型</h2></div><span class="tag tag-green">独立配置</span></div>
+            <div class="repair-model-note">使用 OpenAI 兼容的图片编辑接口（/v1/images/edits）。目录与路由测试不会发送图片；编辑能力会在首次来图任务中实际验证。</div>
+            <div class="field"><label for="repair-profile-name">配置名称</label><input id="repair-profile-name" placeholder="例如 客户来图修整"></div>
+            <div class="field"><label for="repair-base-url">API 地址</label><input id="repair-base-url" type="url" placeholder="https://api.example.com/v1"></div>
+            <div class="field"><label for="repair-model-id">修图模型 ID</label><input id="repair-model-id" placeholder="支持图片输入和编辑的模型"></div>
+            <div class="field"><label for="repair-api-key">API Key</label><input id="repair-api-key" type="password" autocomplete="new-password" placeholder="留空保留已保存密钥"></div>
+            <div class="field"><label for="repair-cost">单次修图估价（人民币）</label><input id="repair-cost" type="number" min="0.01" max="2" step="0.01" value="0.5"></div>
+            <div class="key-state" id="repair-key-state"><i></i><span>未保存 API Key</span></div>
+            <div class="form-actions"><button class="button-primary" id="save-repair-model">保存修图配置</button><button class="button-secondary" id="test-repair-model">测试连接</button><button class="button-danger" id="delete-repair-model">删除</button></div>
+            <div class="form-message" id="repair-model-message" role="status"></div>
           </section>
         </div>
       </section>
