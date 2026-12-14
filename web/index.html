@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
   <link rel="stylesheet" href="/static/style.css?v=20261214">
-  <script defer src="/static/accounts.js?v=20261214"></script>
+  <script defer src="/static/accounts.js?v=20261214.1"></script>
   <script defer src="/static/app.js?v=20261214"></script>
 </head>
 <body>
@@ -15,6 +15,7 @@
     <form class="panel account-login" id="account-login">
       <span class="brand-mark">印</span>
       <h1 id="account-entry-title">登录印物工作台</h1>
+      <p class="form-message hidden" id="temporary-http-note">当前为临时 HTTP 入口，请使用工作台专用密码。</p>
       <div class="field" id="login-email-field"><label for="login-email">邮箱</label><input id="login-email" type="email" autocomplete="username" maxlength="254" required></div>
       <div class="field"><label for="login-password">密码</label><input id="login-password" type="password" autocomplete="current-password" required minlength="12" maxlength="128"></div>
       <button class="button-primary full-button" id="login-submit">登录</button>

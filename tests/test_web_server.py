@@ -364,6 +364,43 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertIn("Secure", response.headers["Set-Cookie"])
             self.assertIn("HttpOnly", response.headers["Set-Cookie"])
 
+    def test_temporary_http_accounts_require_exact_origin_and_preserve_accounts_on_tls_cutover(self):
+        store = web_server.accounts()
+        store.initialize()
+        password = "example-password-123"
+        login = {"email": "admin@example.test", "password": password}
+        store.bootstrap(login["email"], password)
+        origin = "http://81.70.213.82:8088"
+        headers = {"Host": "81.70.213.82:8088", "Origin": origin}
+        with patch.dict(os.environ, {"IMPRINT_ALLOW_REMOTE": "1", "IMPRINT_ALLOWED_HOSTS": "81.70.213.82"}):
+            self.assertEqual(self.request("POST", "/api/auth/login", headers=headers, json=login).status_code, 403)
+            with patch.dict(os.environ, {"IMPRINT_TEMP_HTTP_ACCOUNTS": "1"}):
+                self.assertTrue(self.request("GET", "/api/auth/session", headers=headers).json()["temporary_http"])
+                self.assertEqual(self.request("GET", "/api/artworks", headers=headers).status_code, 401)
+                self.assertEqual(self.request("GET", "/api/auth/session", headers={"Host": "81.70.213.82:80"}).status_code, 403)
+                self.assertEqual(self.request("POST", "/api/auth/login", headers={**headers, "Origin": "https://81.70.213.82:8088"}, json=login).status_code, 403)
+                response = self.request("POST", "/api/auth/login", headers=headers, json=login)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertIn("HttpOnly", response.headers["Set-Cookie"])
+                self.assertNotIn("Secure", response.headers["Set-Cookie"])
+                token = response.cookies.get(web_server.SESSION_COOKIE)
+                invitation = self.request("POST", "/api/admin/accounts", headers=headers,
+                                          cookies={web_server.SESSION_COOKIE: token},
+                                          json={"email": "member@example.test"})
+                self.assertEqual(invitation.status_code, 200, invitation.text)
+                self.assertTrue(invitation.json()["url"].startswith(origin + "/#activate="))
+                with patch.dict(os.environ, {"IMPRINT_PUBLIC_URL": "https://ywgzt.com"}):
+                    self.assertEqual(self.request("GET", "/api/auth/session", headers=headers).status_code, 403)
+                    store.revoke_login_links()
+                    self.assertIsNone(store.session(token))
+                    with store.connection() as db:
+                        self.assertFalse(db.execute("SELECT 1 FROM links").fetchone())
+                    tls = {"Host": "ywgzt.com", "Origin": "https://ywgzt.com", "X-Forwarded-Proto": "https"}
+                    response = self.request("POST", "/api/auth/login", headers=tls, json=login)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertIn("Secure", response.headers["Set-Cookie"])
+                    self.assertEqual(store.members()[0]["email"], "member@example.test")
+
     def test_prompt_preview_uses_the_shared_camera_safe_prompt_builder(self):
         response = self.request(
             "POST",

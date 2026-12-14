@@ -20,6 +20,7 @@ async function initializeAccount() {
   const session = await api("/api/auth/session");
   accountInfo = session.account;
   accountMode = session.enabled;
+  $("temporary-http-note").classList.toggle("hidden", !session.temporary_http);
   const hash = new URLSearchParams(location.hash.slice(1));
   const kind = hash.has("activate") ? "activate" : hash.has("reset") ? "reset" : "";
   if (accountMode && (kind || !accountInfo)) {

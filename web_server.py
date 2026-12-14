@@ -106,11 +106,21 @@ PLACEMENT_OPTIONS = ["满版", "局部构图"]
 
 ACCOUNT = ContextVar("workbench_account", default=None)
 SESSION_COOKIE = "imprint_session"
+TEMPORARY_HTTP_ORIGIN = "http://81.70.213.82:8088"
 SETTINGS_LOCK = threading.RLock()
 
 
+def public_origin():
+    configured = os.environ.get("IMPRINT_PUBLIC_URL")
+    if configured:
+        return configured.rstrip("/")
+    if os.environ.get("IMPRINT_TEMP_HTTP_ACCOUNTS") == "1":
+        return TEMPORARY_HTTP_ORIGIN
+    return ""
+
+
 def account_mode():
-    return bool(os.environ.get("IMPRINT_PUBLIC_URL") or os.environ.get("IMPRINT_ACCOUNTS") == "1"
+    return bool(public_origin() or os.environ.get("IMPRINT_ACCOUNTS") == "1"
                 or (USER_DIR / "accounts.sqlite3").is_file())
 
 
@@ -163,7 +173,7 @@ CUSTOMER_IMAGE_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "TIFF"
 def _ensure_local_request(request: Request) -> None:
     hostname = request.url.hostname
     allowed_hosts = {"127.0.0.1", "localhost", "testserver"}
-    public_host = urlparse(os.environ.get("IMPRINT_PUBLIC_URL", "")).hostname
+    public_host = urlparse(public_origin()).hostname
     if public_host:
         allowed_hosts.add(public_host)
     if os.environ.get("IMPRINT_ALLOW_REMOTE", "").lower() in {"1", "true", "yes"}:
@@ -305,11 +315,11 @@ async def local_only(request: Request, call_next):
             if path.startswith(("/api/auth/", "/api/admin/")) and path != "/api/auth/session":
                 raise HTTPException(404, "账号功能未启用。")
             return await call_next(request)
-        public = urlparse(os.environ.get("IMPRINT_PUBLIC_URL", ""))
+        public = urlparse(public_origin())
         if public.netloc and (
-            request.url.scheme != "https" or request.headers.get("host", "").lower() != public.netloc.lower()
+            request.url.scheme != public.scheme or request.headers.get("host", "").lower() != public.netloc.lower()
         ):
-            raise HTTPException(403, "请使用工作台的 HTTPS 入口。")
+            raise HTTPException(403, "请使用工作台配置的登录地址。")
         if not public.netloc and (
             request.url.hostname not in {"127.0.0.1", "localhost", "testserver"}
             or (request.client and request.client.host not in {"127.0.0.1", "::1", "testclient"})
@@ -1226,7 +1236,8 @@ def auth_session():
     public = accounts().public(account) if account else None
     if public and public["status"] not in {"active", "retrieval"}:
         public = None
-    return {"enabled": account_mode(), "account": public, "service_urls": _permitted_services() if _member() else []}
+    return {"enabled": account_mode(), "account": public, "service_urls": _permitted_services() if _member() else [],
+            "temporary_http": public_origin() == TEMPORARY_HTTP_ORIGIN}
 
 
 @app.post("/api/auth/login")
@@ -1286,7 +1297,7 @@ def _member_settings(body):
 
 
 def _invite_url(request, token, kind):
-    origin = os.environ.get("IMPRINT_PUBLIC_URL") or str(request.base_url)
+    origin = public_origin() or str(request.base_url)
     return {"url": f"{origin.rstrip('/')}/#{kind}={token}"}
 
 
@@ -1998,7 +2009,9 @@ def _open_web_workbench() -> None:
 if __name__ == "__main__":
     try:
         parser = argparse.ArgumentParser()
-        parser.add_argument("--create-admin", metavar="EMAIL")
+        commands = parser.add_mutually_exclusive_group()
+        commands.add_argument("--create-admin", metavar="EMAIL")
+        commands.add_argument("--revoke-login-links", action="store_true")
         args = parser.parse_args()
         if args.create_admin:
             password = getpass.getpass("管理员密码（12 至 128 个字符）：")
@@ -2007,6 +2020,11 @@ if __name__ == "__main__":
             accounts().initialize(recover=False)
             accounts().bootstrap(args.create_admin, password)
             print("管理员账号已创建。")
+        elif args.revoke_login_links:
+            if not accounts().path.is_file():
+                parser.exit(1, "找不到账号数据库。\n")
+            accounts().revoke_login_links()
+            print("已撤销登录会话、邀请和密码重置链接。")
         else:
             _open_web_workbench()
     except (HTTPException, ValueError) as exc:

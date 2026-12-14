@@ -263,6 +263,11 @@ class AccountStore:
         with self.connection(write=True) as db:
             db.execute("DELETE FROM sessions WHERE token=?", (digest(token),))
 
+    def revoke_login_links(self):
+        with self.connection(write=True) as db:
+            db.execute("DELETE FROM sessions")
+            db.execute("DELETE FROM links")
+
     def _usage(self, db, account_id, timestamp=None):
         day = datetime.fromtimestamp(now() if timestamp is None else timestamp, BEIJING).date().isoformat()
         daily = db.execute("SELECT count(*) FROM jobs WHERE account_id=? AND day=?", (account_id, day)).fetchone()[0]

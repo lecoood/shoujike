@@ -19,6 +19,8 @@
 3. 登录后在「模型配置」填写共享模型单次估价和最高费用，再到「账号管理」分配模型、设置次数与预算并复制邀请链接。成员自带密钥支持 `IMPRINT_MEMBER_MODEL_URLS` 指定的 HTTPS 地址。该变量用逗号分隔完整 API 基础地址，默认允许 OpenAI 和 TokenHub。
 4. 共享费用以服务商返回的人民币金额结算，缺少金额时记录估价。超时等无法确认扣费的请求按预留额记账。请按服务商价格设置单次最高费用，工作台据此预留，第三方服务最终扣费独立于工作台账本。
 
+备案期间可显式设置 `IMPRINT_TEMP_HTTP_ACCOUNTS=1`，启用 `http://81.70.213.82:8088` 的独立账号登录。邀请链接使用同一个地址。HTTP 传输未加密，请使用工作台专用密码，优先分配服务端共享模型。切换域名前，配置 HTTPS 反向代理，备份账号数据库，停止工作台服务并运行 `python web_server.py --revoke-login-links` 撤销已有会话和未使用的链接。移除临时开关并设置 `IMPRINT_PUBLIC_URL=https://ywgzt.com` 后启动服务，将旧 IP 入口配置为跳转至域名。账号和期限继续使用原数据库。
+
 ## 模型接口
 
 模型配置按接口类型选择适配器。TokenHub Hy Image 3.5、WAND Vega、Kling Image v3 Omni、Seedream v5 Pro 使用各自的 TokenHub 图像接口。通用 OpenAI 兼容图片服务使用 `/v1/images/generations`。连接测试访问模型目录，不生成图片，也不证明图像生成接口可用。
