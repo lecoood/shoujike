@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import argparse
+import getpass
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
@@ -14,8 +16,11 @@ import threading
 import uuid
 import webbrowser
 import zipfile
+from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -26,8 +31,11 @@ import requests
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from PIL import Image, ImageCms, ImageOps
 import uvicorn
+
+from accounts import AccountStore, BEIJING, email_address, money, now, status as account_status
 
 from model_providers import (
     PROVIDER_OPTIONS,
@@ -96,7 +104,52 @@ PROVIDER_LABELS = {
 STYLE_OPTIONS = ["细腻纹理", "平面插画", "几何图形", "字体排版", "写实摄影", "水彩绘画"]
 PLACEMENT_OPTIONS = ["满版", "局部构图"]
 
-app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None)
+ACCOUNT = ContextVar("workbench_account", default=None)
+SESSION_COOKIE = "imprint_session"
+SETTINGS_LOCK = threading.RLock()
+
+
+def account_mode():
+    return bool(os.environ.get("IMPRINT_PUBLIC_URL") or os.environ.get("IMPRINT_ACCOUNTS") == "1"
+                or (USER_DIR / "accounts.sqlite3").is_file())
+
+
+def accounts():
+    return AccountStore(USER_DIR / "accounts.sqlite3")
+
+
+def _expire_waiting_jobs():
+    with JOBS_LOCK:
+        accounts().cancel_inactive()
+
+
+async def _monitor_expiry():
+    while True:
+        await asyncio.sleep(5)
+        await run_in_threadpool(_expire_waiting_jobs)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    configured = os.environ.get("IMPRINT_PUBLIC_URL")
+    if configured:
+        public = urlparse(configured)
+        if (public.scheme != "https" or not public.hostname or public.username or public.password
+                or public.path not in {"", "/"} or public.query or public.fragment):
+            raise RuntimeError("IMPRINT_PUBLIC_URL 须为 HTTPS 站点根地址。")
+    if account_mode():
+        accounts().initialize()
+    monitor = asyncio.create_task(_monitor_expiry()) if account_mode() else None
+    try:
+        yield
+    finally:
+        if monitor:
+            monitor.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor
+
+
+app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 
@@ -110,6 +163,9 @@ CUSTOMER_IMAGE_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "TIFF"
 def _ensure_local_request(request: Request) -> None:
     hostname = request.url.hostname
     allowed_hosts = {"127.0.0.1", "localhost", "testserver"}
+    public_host = urlparse(os.environ.get("IMPRINT_PUBLIC_URL", "")).hostname
+    if public_host:
+        allowed_hosts.add(public_host)
     if os.environ.get("IMPRINT_ALLOW_REMOTE", "").lower() in {"1", "true", "yes"}:
         allowed_hosts.update(
             host.strip().lower()
@@ -125,6 +181,55 @@ def _ensure_local_request(request: Request) -> None:
             raise HTTPException(status_code=403, detail="请求来源不属于本机工作台。")
         if parsed_origin.netloc.lower() != request.headers.get("host", "").lower():
             raise HTTPException(status_code=403, detail="网页来源与工作台地址不一致。")
+
+
+def _member():
+    account = ACCOUNT.get()
+    return account if account and account["role"] == "member" else None
+
+
+def _scoped(root: Path) -> Path:
+    member = _member()
+    return root / "members" / member["id"] if member else root
+
+
+def _key_scope(profile_id: str):
+    member = _member()
+    return f"member:{member['id']}:{profile_id}" if member and member["billing"] == "own" else profile_id
+
+
+def _require_model_write():
+    member = _member()
+    if member and member["billing"] != "own":
+        raise HTTPException(403, "共享模型由管理员配置。")
+
+
+def _serialize_settings(func):
+    @wraps(func)
+    def locked(*args, **kwargs):
+        with SETTINGS_LOCK:
+            return func(*args, **kwargs)
+    return locked
+
+
+def _service_url(base_url: str):
+    if _member() and base_url not in _permitted_services():
+        raise HTTPException(400, "请选择管理员允许的模型服务地址。")
+
+
+def _profile_id(value):
+    profile_id = str(value or uuid.uuid4().hex)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", profile_id):
+        raise HTTPException(400, "模型配置编号无效。")
+    return profile_id
+
+
+def _permitted_services():
+    defaults = {option["base_url"] for option in PROVIDER_OPTIONS.values()}
+    configured = os.environ.get("IMPRINT_MEMBER_MODEL_URLS")
+    if configured is not None:
+        return sorted({entry.strip().rstrip("/") for entry in configured.split(",") if entry.strip().startswith("https://")})
+    return sorted(defaults)
 
 
 def _read_api_keys() -> dict[str, str]:
@@ -149,6 +254,7 @@ def _write_api_keys(data: dict[str, str]) -> None:
 
 
 def _get_api_key(profile_id: str) -> str | None:
+    profile_id = _key_scope(profile_id)
     try:
         api_key = keyring.get_password(KEYRING_SERVICE, profile_id)
     except keyring.errors.KeyringError:
@@ -160,6 +266,7 @@ def _get_api_key(profile_id: str) -> str | None:
 
 
 def _set_api_key(profile_id: str, api_key: str) -> None:
+    profile_id = _key_scope(profile_id)
     try:
         keyring.set_password(KEYRING_SERVICE, profile_id, api_key)
     except keyring.errors.KeyringError:
@@ -176,6 +283,7 @@ def _set_api_key(profile_id: str, api_key: str) -> None:
 
 
 def _delete_api_key(profile_id: str) -> None:
+    profile_id = _key_scope(profile_id)
     try:
         keyring.delete_password(KEYRING_SERVICE, profile_id)
     except (keyring.errors.KeyringError, keyring.errors.PasswordDeleteError):
@@ -189,15 +297,90 @@ def _delete_api_key(profile_id: str) -> None:
 
 @app.middleware("http")
 async def local_only(request: Request, call_next):
+    token = None
+    path = request.url.path
     try:
         _ensure_local_request(request)
+        if not account_mode():
+            if path.startswith(("/api/auth/", "/api/admin/")) and path != "/api/auth/session":
+                raise HTTPException(404, "账号功能未启用。")
+            return await call_next(request)
+        public = urlparse(os.environ.get("IMPRINT_PUBLIC_URL", ""))
+        if public.netloc and (
+            request.url.scheme != "https" or request.headers.get("host", "").lower() != public.netloc.lower()
+        ):
+            raise HTTPException(403, "请使用工作台的 HTTPS 入口。")
+        if not public.netloc and (
+            request.url.hostname not in {"127.0.0.1", "localhost", "testserver"}
+            or (request.client and request.client.host not in {"127.0.0.1", "::1", "testclient"})
+        ):
+            raise HTTPException(403, "远程账号模式需要配置 HTTPS 入口。")
+        if not path.startswith("/api/") or path == "/api/health":
+            response = await call_next(request)
+            response.headers["Referrer-Policy"] = "no-referrer"
+            return response
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            expected = f"{request.url.scheme}://{request.headers.get('host', '').lower()}"
+            if request.headers.get("origin", "").lower() != expected:
+                raise HTTPException(403, "请从工作台页面提交操作。")
+        account = await run_in_threadpool(accounts().session, request.cookies.get(SESSION_COOKIE))
+        token = ACCOUNT.set(account)
+        if path not in {"/api/auth/session", "/api/auth/login", "/api/auth/logout", "/api/auth/redeem"}:
+            if not account:
+                raise HTTPException(401, "请先登录。")
+            current_status = account_status(account, now())
+            if current_status not in {"active", "retrieval"}:
+                raise HTTPException(403, "账号已到期或停用，请联系管理员。", {"X-Imprint-Session-Ended": "1"})
+            if path.startswith("/api/admin/") and account["role"] != "admin":
+                raise HTTPException(403, "需要管理员权限。")
+            if current_status == "retrieval" and request.method != "GET" and not (
+                request.method == "POST" and re.fullmatch(r"/api/artworks/[^/]+/export", path)
+            ):
+                raise HTTPException(403, "资料取回期可查看和导出已有作品。")
+        response = await call_next(request)
+        response.headers["Cache-Control"] = (
+            "private, no-cache, must-revalidate" if path.startswith("/api/artworks/") and
+            response.headers.get("content-type", "").startswith("image/") else "no-store"
+        )
+        return response
     except HTTPException as exc:
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-    return await call_next(request)
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                            headers={"Cache-Control": "no-store", **(exc.headers or {})})
+    finally:
+        if token is not None:
+            ACCOUNT.reset(token)
+
+
+def _settings_path():
+    member = _member()
+    return _scoped(USER_DIR) / "settings.json" if member else SETTINGS_PATH
 
 
 def _settings() -> dict[str, Any]:
-    data = load_json(SETTINGS_PATH, {"profiles": [], "active_profile": ""})
+    with SETTINGS_LOCK:
+        return _read_settings()
+
+
+def _read_settings() -> dict[str, Any]:
+    member = _member()
+    shared = member and member["billing"] == "shared"
+    path = SETTINGS_PATH if shared else _settings_path()
+    data = load_json(path, {"profiles": [], "active_profile": ""})
+    if shared:
+        allowed = json.loads(member["allowed_models"])
+        profiles = [
+            {key: value for key, value in item.items() if key != "api_key"}
+            for item in data.get("profiles", []) if item["profile_id"] in allowed
+        ]
+        selection = load_json(_settings_path().with_name("shared_selection.json"), {})
+        return {
+            "profiles": profiles,
+            "active_profile": selection.get("active_profile") or (profiles[0]["profile_id"] if profiles else ""),
+            "repair_profile": (
+                {key: value for key, value in data["repair_profile"].items() if key != "api_key"}
+                if member["shared_repair"] and isinstance(data.get("repair_profile"), dict) else None
+            ),
+        }
     profiles = []
     for item in data.get("profiles", []):
         legacy_key = str(item.pop("api_key", "")).strip()
@@ -207,7 +390,7 @@ def _settings() -> dict[str, Any]:
         profiles.append(asdict(profile))
     if profiles != data.get("profiles", []):
         data["profiles"] = profiles
-        save_json(SETTINGS_PATH, data)
+        save_json(path, data)
     return data
 
 
@@ -216,6 +399,10 @@ def _profiles_public(settings: dict[str, Any]) -> list[dict[str, Any]]:
     for item in settings.get("profiles", []):
         profile = dict(item)
         profile["has_api_key"] = bool(_get_api_key(profile["profile_id"]))
+        if _job_billing() == "shared":
+            profile.pop("base_url", None)
+            profile.pop("estimated_cost_rmb", None)
+            profile.pop("max_cost_rmb", None)
         results.append(profile)
     return results
 
@@ -225,6 +412,8 @@ def _profile(profile_id: str) -> ModelProfile:
     item = next((value for value in settings.get("profiles", []) if value.get("profile_id") == profile_id), None)
     if item is None:
         raise HTTPException(status_code=404, detail="模型配置不存在。")
+    if _job_billing() == "own":
+        _service_url(item["base_url"])
     return model_profile_from_data(item)
 
 
@@ -237,6 +426,8 @@ def _repair_profile(settings: dict[str, Any] | None = None) -> RepairProfile | N
     raw = settings.get("repair_profile")
     if not isinstance(raw, dict):
         return None
+    if _job_billing() == "own":
+        _service_url(raw["base_url"])
     return RepairProfile(**raw)
 
 
@@ -245,14 +436,17 @@ def _public_repair_profile(profile: RepairProfile | None) -> dict[str, Any] | No
         return None
     value = asdict(profile)
     value["has_api_key"] = bool(_get_api_key(_repair_key_id(profile.profile_id)))
+    if _job_billing() == "shared":
+        value.pop("base_url", None)
     return value
 
 
 def _customer_intake_folder(intake_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", intake_id):
         raise HTTPException(status_code=400, detail="来图编号格式无效。")
-    folder = (PROJECT_DIR / f"intake_{intake_id}").resolve()
-    if folder.parent != PROJECT_DIR.resolve():
+    root = _scoped(PROJECT_DIR).resolve()
+    folder = (root / f"intake_{intake_id}").resolve()
+    if folder.parent != root:
         raise HTTPException(status_code=400, detail="来图路径无效。")
     return folder
 
@@ -303,8 +497,9 @@ def _template_overlay() -> Image.Image:
 def _artwork_folder(artwork_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", artwork_id):
         raise HTTPException(status_code=400, detail="作品编号格式无效。")
-    folder = (PROJECT_DIR / artwork_id).resolve()
-    if folder.parent != PROJECT_DIR.resolve():
+    root = _scoped(PROJECT_DIR).resolve()
+    folder = (root / artwork_id).resolve()
+    if folder.parent != root:
         raise HTTPException(status_code=400, detail="作品路径无效。")
     return folder
 
@@ -347,7 +542,8 @@ def _public_artwork(artwork: Artwork) -> dict[str, Any]:
     value = asdict(artwork)
     image_stat = Path(artwork.image_path).stat()
     image_version = f"{image_stat.st_mtime_ns:x}-{image_stat.st_size:x}"
-    value["image_url"] = f"/api/artworks/{artwork.artwork_id}/image?v={image_version}"
+    cache_suffix = "&account=1" if ACCOUNT.get() else ""
+    value["image_url"] = f"/api/artworks/{artwork.artwork_id}/image?v={image_version}{cache_suffix}"
     value["print_preview_version"] = _print_preview_version(artwork)
     value["preview_renderer_version"] = _read_preview_renderer_version(artwork.artwork_id)
     value.pop("image_path", None)
@@ -363,7 +559,7 @@ def _public_artwork(artwork: Artwork) -> dict[str, Any]:
         previews.append({
             "index": index,
             "name": SCENE_NAMES[index - 1],
-            "url": f"/api/artworks/{artwork.artwork_id}/previews/{index}.png?v={version}" if ready else f"/api/artworks/{artwork.artwork_id}/previews/{index}.png",
+            "url": f"/api/artworks/{artwork.artwork_id}/previews/{index}.png?v={version}{cache_suffix}",
             "version": version,
             "ready": ready,
         })
@@ -375,6 +571,7 @@ def _print_preview_version(artwork: Artwork) -> str:
     source_stat = Path(artwork.image_path).stat()
     signature = (
         RENDERER_VERSION,
+        bool(ACCOUNT.get()),
         source_stat.st_mtime_ns,
         source_stat.st_size,
         artwork.scale,
@@ -445,8 +642,11 @@ def _ensure_artwork_previews_current(artwork: Artwork, force: bool = False) -> l
 
 def _all_artworks() -> list[Artwork]:
     artworks = []
-    for folder in PROJECT_DIR.iterdir():
-        if not folder.is_dir():
+    root = _scoped(PROJECT_DIR)
+    if not root.is_dir():
+        return []
+    for folder in root.iterdir():
+        if not folder.is_dir() or folder.is_symlink():
             continue
         data = load_json(folder / "artwork.json", None)
         if not isinstance(data, dict):
@@ -499,6 +699,119 @@ def _update_job(job_id: str, **values: Any) -> None:
     with JOBS_LOCK:
         if job_id in JOBS:
             JOBS[job_id].update(values)
+            if ACCOUNT.get():
+                accounts().save_job(JOBS[job_id])
+
+
+def _job_billing():
+    member = _member()
+    return member["billing"] if member else "admin"
+
+
+def _job_cost(profile, repair=False):
+    estimate = profile.estimated_cost_rmb
+    ceiling = profile.max_cost_rmb or estimate
+    if repair and ceiling > CUSTOMER_IMAGE_BUDGET_RMB:
+        raise HTTPException(400, "单次最高费用超出来图预算。")
+    if _job_billing() == "shared" and (estimate is None or ceiling is None):
+        raise HTTPException(409, "请管理员先设置共享模型单次估价和最高费用。")
+    return (money(estimate) if estimate is not None else None, money(ceiling or 0))
+
+
+def _configured_costs(raw, maximum=1_000_000, required=False):
+    estimate = raw.get("estimated_cost_rmb")
+    ceiling = raw.get("max_cost_rmb")
+    if estimate in (None, "") and ceiling in (None, "") and not required:
+        return None, None
+    estimate = money(estimate, maximum)
+    ceiling = money(ceiling, maximum) if ceiling not in (None, "") else estimate
+    if not 0 < estimate <= ceiling:
+        raise HTTPException(400, "单次估价须大于零且不超过单次最高费用。")
+    return estimate / 1_000_000, ceiling / 1_000_000
+
+
+def _queue_job(job, profile, worker, *args, prepare=None):
+    account = ACCOUNT.get()
+    if account:
+        _, ceiling = _job_cost(profile, repair=job.get("job_type") == "customer_image")
+    with JOBS_LOCK:
+        if account:
+            accounts().submit(account["id"], job, ceiling, _job_billing())
+        JOBS[job["job_id"]] = job
+    try:
+        if prepare:
+            prepare()
+        if account:
+            GENERATION_EXECUTOR.submit(copy_context().run, _run_account_job, worker, job["job_id"], args)
+        else:
+            GENERATION_EXECUTOR.submit(worker, job["job_id"], *args)
+    except Exception:
+        _update_job(job["job_id"], status="failed", stage="failed", message="任务保存或调度失败，请重试。")
+        if account:
+            with JOBS_LOCK:
+                JOBS.pop(job["job_id"], None)
+        raise
+
+
+def _run_account_job(worker, job_id, args):
+    store = accounts()
+    account_id = ACCOUNT.get()["id"]
+    with JOBS_LOCK:
+        if store.job(account_id, job_id)["status"] != "queued":
+            JOBS.pop(job_id, None)
+            return
+        try:
+            store.check_job(account_id, _job_billing())
+        except HTTPException as exc:
+            job = JOBS[job_id]
+            job.update(status="cancelled", stage="cancelled", message=exc.detail)
+            store.save_job(job)
+            JOBS.pop(job_id, None)
+            return
+        JOBS[job_id]["status"] = "running"
+        store.save_job(JOBS[job_id])
+    try:
+        worker(job_id, *args)
+    except Exception:
+        _update_job(job_id, status="failed", stage="failed", message="任务处理失败。")
+        raise
+    finally:
+        with JOBS_LOCK:
+            JOBS.pop(job_id, None)
+
+
+def _start_charge(job_id, attempt, profile, repair=False):
+    if ACCOUNT.get():
+        if _job_billing() == "own":
+            _service_url(profile.base_url)
+        if _job_billing() == "shared":
+            configured = _settings()
+            if repair:
+                current = _repair_profile(configured)
+            else:
+                data = next((item for item in configured["profiles"] if item["profile_id"] == profile.profile_id), None)
+                current = model_profile_from_data(data) if data else None
+            key_id = _repair_key_id(profile.profile_id) if repair else profile.profile_id
+            if current != profile or not _get_api_key(key_id):
+                raise HTTPException(403, "共享模型配置已变更，请重新提交任务。")
+        estimate, ceiling = _job_cost(profile, repair)
+        accounts().start_charge(job_id, attempt, ceiling, profile.profile_id, repair)
+        return estimate
+    return None
+
+
+def _settle_charge(job_id, attempt, actual, estimate, failed=False):
+    if ACCOUNT.get():
+        accounts().settle(job_id, attempt, actual, estimate, failed)
+
+
+def _job_error(exc, api_key):
+    return _redact_customer_secret(str(exc.detail if isinstance(exc, HTTPException) else exc), api_key)
+
+
+def _verify_job_active():
+    if ACCOUNT.get():
+        accounts().check_job(ACCOUNT.get()["id"], _job_billing())
 
 
 def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, api_key: str) -> None:
@@ -508,9 +821,20 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
     placement = body["placement"]
     enriched = build_image_prompt(prompt, style, placement, profile.model)
     try:
-        image = generate_image(profile.provider_type, profile.base_url, profile.model, api_key, enriched)
+        estimate = _start_charge(job_id, 1, profile)
+        actual = None
+        def record_cost(amount):
+            nonlocal actual
+            actual = amount
+        try:
+            options = {"report_cost": record_cost} if ACCOUNT.get() else {}
+            image = generate_image(profile.provider_type, profile.base_url, profile.model, api_key, enriched, **options)
+        except Exception:
+            _settle_charge(job_id, 1, actual, estimate, failed=True)
+            raise
+        _settle_charge(job_id, 1, actual, estimate)
         artwork_id = uuid.uuid4().hex
-        folder = PROJECT_DIR / artwork_id
+        folder = _artwork_folder(artwork_id)
         folder.mkdir(parents=True, exist_ok=True)
         image_path = folder / "artwork.png"
         image.save(image_path, format="PNG")
@@ -560,7 +884,7 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
             job_id,
             status="failed",
             stage="failed",
-            message=str(exc),
+            message=_job_error(exc, api_key),
             completed_at=datetime.now().isoformat(timespec="seconds"),
         )
 
@@ -569,6 +893,7 @@ def _customer_intake_state(intake_id: str, job: dict[str, Any]) -> None:
     folder = _customer_intake_folder(intake_id)
     save_json(folder / "processing.json", {
         "intake_id": intake_id,
+        "job_id": job.get("job_id", ""),
         "source_type": "customer_upload",
         "original_name": job.get("original_name", ""),
         "description": job.get("description", ""),
@@ -596,6 +921,8 @@ def _customer_job_update(job_id: str, **values: Any) -> dict[str, Any]:
         snapshot = dict(job)
         snapshot.setdefault("spent_rmb", 0.0)
         snapshot.setdefault("budget_rmb", CUSTOMER_IMAGE_BUDGET_RMB)
+        if ACCOUNT.get():
+            accounts().save_job(snapshot)
     _customer_intake_state(snapshot["intake_id"], snapshot)
     return snapshot
 
@@ -611,7 +938,7 @@ def _create_customer_artwork(
     validation: dict[str, Any],
 ) -> Artwork:
     artwork_id = uuid.uuid4().hex
-    folder = PROJECT_DIR / artwork_id
+    folder = _artwork_folder(artwork_id)
     folder.mkdir(parents=True, exist_ok=True)
     image_path = folder / "artwork.png"
     processed_image.convert("RGBA").save(image_path, format="PNG")
@@ -694,6 +1021,7 @@ def _run_customer_image_job(
     attempt_log: list[dict[str, Any]] = []
     current_validation: dict[str, Any] = {}
     try:
+        _verify_job_active()
         source_path = intake_folder / "original_normalized.png"
         with Image.open(source_path) as source_image:
             source = ImageOps.exif_transpose(source_image).convert("RGBA")
@@ -711,13 +1039,14 @@ def _run_customer_image_job(
 
         current_image = prepared
         estimated_cost = float(repair_profile.estimated_cost_rmb)
+        maximum_cost = repair_profile.max_cost_rmb or estimated_cost
         attempt = 0
         passed = False
         final_validation: dict[str, Any] = {
             "initial_subject_bounds": list(subject_bounds),
             "initial_subject_coverage": confidence,
         }
-        while spent + estimated_cost <= CUSTOMER_IMAGE_BUDGET_RMB + 1e-9:
+        while spent + maximum_cost <= CUSTOMER_IMAGE_BUDGET_RMB + 1e-9:
             attempt += 1
             _customer_job_update(
                 job_id,
@@ -734,7 +1063,13 @@ def _run_customer_image_job(
                 attempt,
                 current_validation,
             )
+            estimate = _start_charge(job_id, attempt, repair_profile, repair=True)
+            reported_cost = None
+            def record_cost(amount):
+                nonlocal reported_cost
+                reported_cost = amount
             try:
+                options = {"report_cost": record_cost} if ACCOUNT.get() else {}
                 candidate, actual_cost = edit_image(
                     repair_profile.base_url,
                     repair_profile.model,
@@ -742,17 +1077,21 @@ def _run_customer_image_job(
                     round_prompt,
                     current_image,
                     keep_mask,
+                    **options,
                 )
             except Exception as exc:
-                spent = round(spent + estimated_cost, 6)
+                failed_cost = reported_cost if reported_cost is not None else maximum_cost
+                _settle_charge(job_id, attempt, reported_cost, estimate, failed=True)
+                spent = round(spent + failed_cost, 6)
                 attempt_log.append({
                     "attempt": attempt,
                     "status": "request_failed",
                     "message": _redact_customer_secret(str(exc), api_key)[:800],
-                    "charged_cost_rmb": estimated_cost,
+                    "charged_cost_rmb": failed_cost,
                 })
                 raise
 
+            _settle_charge(job_id, attempt, actual_cost, estimate)
             charged_cost = estimated_cost if actual_cost is None else actual_cost
             spent = round(spent + charged_cost, 6)
             candidate = fit_without_cropping(candidate, (COMPOSITION_WIDTH, COMPOSITION_HEIGHT))
@@ -788,9 +1127,12 @@ def _run_customer_image_job(
                     if passed else "主体尚未完全进入安全区，将在预算内自动修整重试。"
                 ),
             )
+            enforced_ceiling = ACCOUNT.get() or repair_profile.max_cost_rmb is not None
+            if not passed and enforced_ceiling and actual_cost is not None and actual_cost > maximum_cost:
+                raise ValueError("服务商报告的费用超过单次最高费用，已停止重试。")
             if passed:
                 break
-            if spent + estimated_cost > CUSTOMER_IMAGE_BUDGET_RMB + 1e-9:
+            if spent + maximum_cost > CUSTOMER_IMAGE_BUDGET_RMB + 1e-9:
                 break
             current_image = candidate
             keep_mask = candidate_subject_mask
@@ -868,7 +1210,7 @@ def _run_customer_image_job(
             spent_rmb=spent,
             attempt_log=attempt_log,
             validation=current_validation,
-            message=_redact_customer_secret(str(exc), api_key),
+            message=_job_error(exc, api_key),
             completed_at=datetime.now().isoformat(timespec="seconds"),
         )
 
@@ -876,6 +1218,138 @@ def _run_customer_image_job(
 @app.get("/", response_class=HTMLResponse)
 def index():
     return (WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/auth/session")
+def auth_session():
+    account = ACCOUNT.get()
+    public = accounts().public(account) if account else None
+    if public and public["status"] not in {"active", "retrieval"}:
+        public = None
+    return {"enabled": account_mode(), "account": public, "service_urls": _permitted_services() if _member() else []}
+
+
+@app.post("/api/auth/login")
+def auth_login(request: Request, response: Response, body: dict[str, Any]):
+    email = email_address(body.get("email", ""))
+    password = str(body.get("password", ""))
+    if not 12 <= len(password) <= 128:
+        raise HTTPException(401, "邮箱或密码错误。")
+    previous = request.cookies.get(SESSION_COOKIE)
+    token = accounts().login(email, password, request.client.host if request.client else "")
+    if previous:
+        accounts().logout(previous)
+    response.set_cookie(SESSION_COOKIE, token, max_age=7 * 86400, httponly=True,
+                        secure=request.url.scheme == "https", samesite="strict")
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        accounts().logout(token)
+    response.delete_cookie(SESSION_COOKIE, httponly=True, secure=request.url.scheme == "https", samesite="strict")
+    return {"ok": True}
+
+
+@app.post("/api/auth/redeem")
+def auth_redeem(body: dict[str, Any]):
+    kind = body.get("kind")
+    token = str(body.get("token", ""))
+    if kind not in {"activate", "reset"} or not 32 <= len(token) <= 128:
+        raise HTTPException(400, "链接格式无效。")
+    accounts().redeem(token, str(body.get("password", "")), kind)
+    return {"ok": True}
+
+
+@app.get("/api/account/usage")
+def account_usage():
+    user = ACCOUNT.get()
+    if not user:
+        raise HTTPException(404, "账号功能未启用。")
+    return accounts().member_usage(user["id"])
+
+
+def _member_settings(body):
+    billing = body.get("billing", "shared")
+    daily = body.get("daily_limit", 10)
+    allowed = body.get("allowed_models", [])
+    if billing not in {"shared", "own"} or type(daily) is not int or not 0 <= daily <= 10000:
+        raise HTTPException(400, "请选择付费方式，并填写每日任务上限。")
+    if not isinstance(allowed, list) or any(not isinstance(item, str) for item in allowed):
+        raise HTTPException(400, "共享模型列表无效。")
+    configured = {item["profile_id"] for item in _settings()["profiles"]}
+    if not set(allowed) <= configured:
+        raise HTTPException(400, "共享模型已变更，请刷新后重试。")
+    return billing, daily, money(body.get("budget_rmb", 10)), json.dumps(sorted(set(allowed))), bool(body.get("shared_repair"))
+
+
+def _invite_url(request, token, kind):
+    origin = os.environ.get("IMPRINT_PUBLIC_URL") or str(request.base_url)
+    return {"url": f"{origin.rstrip('/')}/#{kind}={token}"}
+
+
+def _account_cutoff(value):
+    try:
+        cutoff = int(datetime.strptime(value, "%Y-%m-%dT%H:%M").replace(tzinfo=BEIJING).timestamp())
+    except (ValueError, TypeError, OverflowError, OSError):
+        raise HTTPException(400, "请填写北京时间截止时间。")
+    if cutoff <= now():
+        raise HTTPException(400, "截止时间应晚于现在。")
+    return cutoff
+
+
+@app.get("/api/admin/accounts")
+def list_accounts():
+    return accounts().members()
+
+
+@app.get("/api/admin/accounts/{account_id}/usage")
+def admin_usage(account_id: str):
+    return accounts().member_usage(account_id)
+
+
+@app.post("/api/admin/accounts")
+def invite_account(request: Request, body: dict[str, Any]):
+    email = email_address(body.get("email", ""))
+    duration = body.get("duration_days", 7)
+    cutoff = None
+    if duration is None:
+        cutoff = _account_cutoff(body.get("cutoff_beijing"))
+    elif type(duration) is not int or duration not in {7, 30}:
+        raise HTTPException(400, "请选择 7 天、30 天或指定截止时间。")
+    billing, daily, budget, allowed, repair = _member_settings(body)
+    token = accounts().invite(email, duration, cutoff, billing, daily, budget, json.loads(allowed), repair)
+    return _invite_url(request, token, "activate")
+
+
+@app.post("/api/admin/accounts/{account_id}/{action}")
+def manage_account(request: Request, account_id: str, action: str, body: dict[str, Any]):
+    values = None
+    if action == "settings":
+        values = _member_settings(body)
+    elif action == "renew":
+        values = body.get("days")
+        if type(values) is not int or not 1 <= values <= 3650:
+            raise HTTPException(400, "续期天数须为 1 至 3650 天。")
+    elif action == "deadline":
+        duration = body.get("duration_days")
+        if duration is not None and (type(duration) is not int or duration not in {7, 30}):
+            raise HTTPException(400, "请选择有效期。")
+        if duration is not None and accounts().member_usage(account_id)["status"] != "invited":
+            raise HTTPException(400, "已激活的账号请使用指定截止时间或续期。")
+        values = (duration, _account_cutoff(body.get("cutoff_beijing")) if duration is None else None)
+    elif action not in {"invite", "reset", "disable", "enable"}:
+        raise HTTPException(404, "未知的账号操作。")
+    with JOBS_LOCK:
+        old = accounts().member_usage(account_id) if action == "settings" else None
+        token = accounts().change_member(account_id, action, values)
+        if action == "disable" or (old and old["billing"] != values[0]):
+            accounts().cancel_waiting(account_id)
+    if token:
+        return _invite_url(request, token, "activate" if action == "invite" else "reset")
+    return {"ok": True}
 
 
 @app.get("/api/health")
@@ -898,7 +1372,9 @@ def list_models():
 
 
 @app.put("/api/models")
+@_serialize_settings
 def save_models(body: dict[str, Any]):
+    _require_model_write()
     raw_profiles = body.get("profiles")
     if not isinstance(raw_profiles, list):
         raise HTTPException(status_code=400, detail="配置列表格式无效。")
@@ -910,7 +1386,7 @@ def save_models(body: dict[str, Any]):
         provider_type = raw.get("provider_type")
         if provider_type not in PROVIDER_OPTIONS:
             raise HTTPException(status_code=400, detail="请选择支持的接口类型。")
-        profile_id = str(raw.get("profile_id") or uuid.uuid4().hex)
+        profile_id = _profile_id(raw.get("profile_id"))
         if profile_id in seen_ids:
             raise HTTPException(status_code=400, detail="配置编号重复。")
         seen_ids.add(profile_id)
@@ -921,34 +1397,41 @@ def save_models(body: dict[str, Any]):
             raise HTTPException(status_code=400, detail="每套配置都需要名称、API 地址和模型 ID。")
         if urlparse(base_url).scheme not in {"http", "https"} or not urlparse(base_url).netloc:
             raise HTTPException(status_code=400, detail=f"配置“{name}”的 API 地址无效。")
+        _service_url(base_url)
+        estimate, ceiling = _configured_costs(raw)
         api_key = str(raw.get("api_key", "")).strip()
         if api_key:
             _set_api_key(profile_id, api_key)
-        profile = ModelProfile(profile_id, name, base_url, model, provider_type)
+        profile = ModelProfile(profile_id, name, base_url, model, provider_type, estimate, ceiling)
         saved_profiles.append(asdict(profile))
     active_profile = str(body.get("active_profile", ""))
     if active_profile not in seen_ids:
         active_profile = saved_profiles[0]["profile_id"] if saved_profiles else ""
     data = {**previous, "profiles": saved_profiles, "active_profile": active_profile}
-    save_json(SETTINGS_PATH, data)
+    save_json(_settings_path(), data)
     for removed_id in previous_ids - seen_ids:
         _delete_api_key(removed_id)
     return {"profiles": _profiles_public(data), "active_profile": active_profile}
 
 
 @app.put("/api/models/active")
+@_serialize_settings
 def set_active_model(body: dict[str, Any]):
     profile_id = str(body.get("profile_id", ""))
     settings = _settings()
     if profile_id and not any(item.get("profile_id") == profile_id for item in settings.get("profiles", [])):
         raise HTTPException(status_code=404, detail="模型配置不存在。")
     settings["active_profile"] = profile_id
-    save_json(SETTINGS_PATH, settings)
+    if _job_billing() == "shared":
+        save_json(_settings_path().with_name("shared_selection.json"), {"active_profile": profile_id})
+    else:
+        save_json(_settings_path(), settings)
     return {"active_profile": profile_id}
 
 
 @app.post("/api/models/test")
 def test_model_connection(body: dict[str, Any]):
+    _require_model_write()
     profile = _profile(str(body.get("profile_id", "")))
     api_key = _get_api_key(profile.profile_id)
     if not api_key:
@@ -978,29 +1461,29 @@ def get_repair_model():
 
 
 @app.put("/api/repair-model")
+@_serialize_settings
 def save_repair_model(body: dict[str, Any]):
+    _require_model_write()
     previous_settings = _settings()
     previous = _repair_profile(previous_settings)
     if body.get("enabled") is False:
         if previous:
             _delete_api_key(_repair_key_id(previous.profile_id))
         updated = {key: value for key, value in previous_settings.items() if key != "repair_profile"}
-        save_json(SETTINGS_PATH, updated)
+        save_json(_settings_path(), updated)
         return {"profile": None}
 
-    profile_id = str(body.get("profile_id") or (previous.profile_id if previous else uuid.uuid4().hex))
+    profile_id = _profile_id(body.get("profile_id") or (previous.profile_id if previous else None))
     name = str(body.get("name", "")).strip()
     base_url = str(body.get("base_url", "")).strip().rstrip("/")
     model = str(body.get("model", "")).strip()
-    try:
-        estimated_cost = float(body.get("estimated_cost_rmb", 0))
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="请填写有效的单次修图估价。") from exc
+    estimated_cost, ceiling = _configured_costs(body, CUSTOMER_IMAGE_BUDGET_RMB, required=True)
     if not name or not base_url or not model:
         raise HTTPException(status_code=400, detail="修图模型需要名称、API 地址和模型 ID。")
     parsed_url = urlparse(base_url)
     if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
         raise HTTPException(status_code=400, detail="修图模型 API 地址无效。")
+    _service_url(base_url)
     if not 0 < estimated_cost <= CUSTOMER_IMAGE_BUDGET_RMB:
         raise HTTPException(
             status_code=400,
@@ -1011,9 +1494,9 @@ def save_repair_model(body: dict[str, Any]):
         _set_api_key(_repair_key_id(profile_id), api_key)
     elif previous is None and not _get_api_key(_repair_key_id(profile_id)):
         raise HTTPException(status_code=400, detail="请填写修图模型 API Key。")
-    profile = RepairProfile(profile_id, name, base_url, model, estimated_cost)
+    profile = RepairProfile(profile_id, name, base_url, model, estimated_cost, ceiling)
     updated = {**previous_settings, "repair_profile": asdict(profile)}
-    save_json(SETTINGS_PATH, updated)
+    save_json(_settings_path(), updated)
     if previous and previous.profile_id != profile_id:
         _delete_api_key(_repair_key_id(previous.profile_id))
     return {"profile": _public_repair_profile(profile)}
@@ -1021,6 +1504,7 @@ def save_repair_model(body: dict[str, Any]):
 
 @app.post("/api/repair-model/test")
 def test_repair_model():
+    _require_model_write()
     profile = _repair_profile()
     if profile is None:
         raise HTTPException(status_code=400, detail="请先保存修图模型配置。")
@@ -1095,11 +1579,8 @@ async def create_customer_image(
 
     intake_id = uuid.uuid4().hex
     folder = _customer_intake_folder(intake_id)
-    folder.mkdir(parents=True, exist_ok=False)
     extension = CUSTOMER_IMAGE_FORMATS[image_format]
     original_name = Path(file.filename or f"customer-image{extension}").name[:180]
-    (folder / "original_upload").write_bytes(contents)
-    normalized.save(folder / "original_normalized.png", format="PNG")
     prompt = str(description).strip()[:1200]
     job_id = uuid.uuid4().hex
     job = {
@@ -1122,10 +1603,13 @@ async def create_customer_image(
         "description": prompt,
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
-    with JOBS_LOCK:
-        JOBS[job_id] = job
-    _customer_intake_state(intake_id, job)
-    GENERATION_EXECUTOR.submit(_run_customer_image_job, job_id, repair_profile, api_key)
+    def save_intake():
+        folder.mkdir(parents=True, exist_ok=False)
+        (folder / "original_upload").write_bytes(contents)
+        normalized.save(folder / "original_normalized.png", format="PNG")
+        _customer_intake_state(intake_id, job)
+
+    _queue_job(job, repair_profile, _run_customer_image_job, repair_profile, api_key, prepare=save_intake)
     return {"job_id": job_id, "intake_id": intake_id, "status": "queued"}
 
 
@@ -1135,6 +1619,11 @@ def get_customer_image_processing(intake_id: str):
     data = load_json(path, None)
     if not isinstance(data, dict):
         raise HTTPException(status_code=404, detail="来图处理记录不存在。")
+    account = ACCOUNT.get()
+    if account and data.get("job_id"):
+        job = accounts().job(account["id"], data["job_id"])
+        if job["status"] in {"cancelled", "failed"} and data["status"] in {"queued", "running"}:
+            data.update(status=job["status"], stage=job["stage"], message=job["message"])
     return data
 
 
@@ -1198,7 +1687,7 @@ def template_overlay():
 
 @app.get("/api/draft")
 def get_draft():
-    return load_json(USER_DIR / "current_draft.json", {})
+    return load_json(_scoped(USER_DIR) / "current_draft.json", {})
 
 
 @app.put("/api/draft")
@@ -1211,7 +1700,8 @@ def save_draft(body: dict[str, Any]):
         "placement": body.get("placement") if body.get("placement") in allowed_placements else PLACEMENT_OPTIONS[0],
         "artwork_id": str(body.get("artwork_id", ""))[:100],
     }
-    save_json(USER_DIR / "current_draft.json", value)
+    with SETTINGS_LOCK:
+        save_json(_scoped(USER_DIR) / "current_draft.json", value)
     return value
 
 
@@ -1254,6 +1744,11 @@ def print_preview(artwork_id: str, overlay: bool = False):
 
 @app.put("/api/artworks/{artwork_id}")
 def update_artwork(artwork_id: str, body: dict[str, Any]):
+    with _print_preview_lock(artwork_id):
+        return _update_artwork(artwork_id, body)
+
+
+def _update_artwork(artwork_id, body):
     artwork = _load_artwork(artwork_id)
     limits = {
         "scale": (10, 200),
@@ -1292,25 +1787,26 @@ def create_generation(body: dict[str, Any]):
     if style not in STYLE_OPTIONS or placement not in PLACEMENT_OPTIONS:
         raise HTTPException(status_code=400, detail="绘画方式或构图区域不受支持。")
     clean_body = {"prompt": prompt, "style": style, "placement": placement}
-    with JOBS_LOCK:
-        job_id = uuid.uuid4().hex
-        JOBS[job_id] = {
-            "job_id": job_id,
-            "title": prompt[:36].replace("\n", " ") or "未命名作品",
-            "status": "queued",
-            "stage": "queued",
-            "progress": 0,
-            "message": "已进入本机生成任务。",
-            "artwork_id": "",
-            "preview_errors": [],
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-        }
-    GENERATION_EXECUTOR.submit(_run_generation, job_id, clean_body, profile, api_key)
+    job_id = uuid.uuid4().hex
+    job = {
+        "job_id": job_id,
+        "title": prompt[:36].replace("\n", " ") or "未命名作品",
+        "status": "queued",
+        "stage": "queued",
+        "progress": 0,
+        "message": "已进入本机生成任务。",
+        "artwork_id": "",
+        "preview_errors": [],
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    _queue_job(job, profile, _run_generation, clean_body, profile, api_key)
     return {"job_id": job_id, "status": "queued"}
 
 
 @app.get("/api/generations")
 def list_generations():
+    if ACCOUNT.get():
+        return accounts().jobs(ACCOUNT.get()["id"])
     with JOBS_LOCK:
         active_jobs = [
             dict(job)
@@ -1322,6 +1818,8 @@ def list_generations():
 
 @app.get("/api/generations/{job_id}")
 def get_generation(job_id: str):
+    if ACCOUNT.get():
+        return accounts().job(ACCOUNT.get()["id"], job_id)
     with JOBS_LOCK:
         job = JOBS.get(job_id)
         if job is None:
@@ -1382,7 +1880,8 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
         if not passed:
             raise ValueError(f"当前图案变换后未通过黄色安全区复检，禁止导出。检查结果：{details}")
     product_id = safe_name(product_id_value)
-    export_folder = EXPORT_DIR / product_id
+    export_root = _scoped(EXPORT_DIR)
+    export_folder = export_root / (uuid.uuid4().hex if ACCOUNT.get() else product_id)
     export_folder.mkdir(parents=True, exist_ok=True)
     _ensure_artwork_previews_current(artwork)
     preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
@@ -1399,6 +1898,9 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
     settings = _settings()
     profile_data = next((item for item in settings.get("profiles", []) if item["profile_id"] == artwork.profile_id), {})
     repair_model_data = settings.get("repair_profile", {}) if artwork.source_type == "customer_upload" else {}
+    if _job_billing() == "shared":
+        profile_data = {key: value for key, value in profile_data.items() if key in {"profile_id", "name", "model", "provider_type"}}
+        repair_model_data = {key: value for key, value in (repair_model_data or {}).items() if key in {"profile_id", "name", "model"}}
     manifest = {
         "product_id": product_id,
         "artwork_id": artwork.artwork_id,
@@ -1418,7 +1920,7 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
     save_json(export_folder / "delivery_manifest.json", manifest)
-    zip_path = EXPORT_DIR / f"{product_id}.zip"
+    zip_path = export_root / (f"{export_folder.name}--{product_id[:120]}.zip" if ACCOUNT.get() else f"{product_id}.zip")
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(export_folder.iterdir()):
             if path.is_file():
@@ -1430,8 +1932,8 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
 def export_artwork(artwork_id: str, body: dict[str, Any]):
     artwork = _load_artwork(artwork_id)
     product_id = str(body.get("product_id", "")).strip()
-    if not product_id:
-        raise HTTPException(status_code=400, detail="请填写商品 ID。")
+    if not product_id or len(safe_name(product_id)) > 120:
+        raise HTTPException(status_code=400, detail="请填写不超过 120 个文件名字符的商品 ID。")
     try:
         zip_path = _create_delivery(artwork, product_id)
     except Exception as exc:
@@ -1443,10 +1945,14 @@ def export_artwork(artwork_id: str, body: dict[str, Any]):
 def download_export(filename: str):
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,180}\.zip", filename):
         raise HTTPException(status_code=400, detail="导出文件名无效。")
-    path = (EXPORT_DIR / filename).resolve()
-    if path.parent != EXPORT_DIR.resolve() or not path.is_file():
+    root = _scoped(EXPORT_DIR).resolve()
+    path = (root / filename).resolve()
+    if path.parent != root or not path.is_file():
         raise HTTPException(status_code=404, detail="导出文件不存在。")
-    return FileResponse(path, media_type="application/zip", filename=filename)
+    download_name = filename
+    if ACCOUNT.get() and re.match(r"^[a-f0-9]{32}--", filename):
+        download_name = filename[34:]
+    return FileResponse(path, media_type="application/zip", filename=download_name)
 
 
 @app.get("/favicon.ico")
@@ -1491,6 +1997,19 @@ def _open_web_workbench() -> None:
 
 if __name__ == "__main__":
     try:
-        _open_web_workbench()
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--create-admin", metavar="EMAIL")
+        args = parser.parse_args()
+        if args.create_admin:
+            password = getpass.getpass("管理员密码（12 至 128 个字符）：")
+            if password != getpass.getpass("再次输入密码："):
+                parser.exit(1, "两次密码不一致。\n")
+            accounts().initialize(recover=False)
+            accounts().bootstrap(args.create_admin, password)
+            print("管理员账号已创建。")
+        else:
+            _open_web_workbench()
+    except (HTTPException, ValueError) as exc:
+        raise SystemExit(exc.detail if isinstance(exc, HTTPException) else str(exc)) from exc
     except KeyboardInterrupt:
         pass

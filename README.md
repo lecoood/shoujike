@@ -12,6 +12,13 @@
 
 两个版本共用 `projects`、`user_data`、`exports` 和 Windows 凭据管理器。作品图案与项目 JSON 保存在 `projects`，交付文件保存在 `exports`。API Key 只由本机 Python 服务读写 Windows 凭据管理器，浏览器页面不会读回密钥。
 
+## 网页版账号管理
+
+1. 备份 `projects`、`user_data`、`exports` 和独立存放的系统凭据，并安装 `requirements-web.txt`。在工作台目录用服务运行账号执行 `python web_server.py --create-admin 管理员邮箱`，按提示设置密码。历史文件保留在原目录，由首个管理员访问。成员数据写入各目录下的独立空间。
+2. 对外部署时将 `IMPRINT_PUBLIC_URL` 设为工作台 HTTPS 根地址，例如 `https://studio.example.com`。反向代理保留 Host 和 HTTPS 协议，Uvicorn 在回环地址启动，使用单个进程并只信任本机代理。创建账号数据库后，本机也可以通过回环地址登录。
+3. 登录后在「模型配置」填写共享模型单次估价和最高费用，再到「账号管理」分配模型、设置次数与预算并复制邀请链接。成员自带密钥支持 `IMPRINT_MEMBER_MODEL_URLS` 指定的 HTTPS 地址。该变量用逗号分隔完整 API 基础地址，默认允许 OpenAI 和 TokenHub。
+4. 共享费用以服务商返回的人民币金额结算，缺少金额时记录估价。超时等无法确认扣费的请求按预留额记账。请按服务商价格设置单次最高费用，工作台据此预留，第三方服务最终扣费独立于工作台账本。
+
 ## 模型接口
 
 模型配置按接口类型选择适配器。TokenHub Hy Image 3.5、WAND Vega、Kling Image v3 Omni、Seedream v5 Pro 使用各自的 TokenHub 图像接口。通用 OpenAI 兼容图片服务使用 `/v1/images/generations`。连接测试访问模型目录，不生成图片，也不证明图像生成接口可用。

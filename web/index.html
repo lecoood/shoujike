@@ -5,11 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261208.2">
-  <script defer src="/static/app.js?v=20261208.2"></script>
+  <link rel="stylesheet" href="/static/style.css?v=20261214">
+  <script defer src="/static/accounts.js?v=20261214"></script>
+  <script defer src="/static/app.js?v=20261214"></script>
 </head>
 <body>
-  <div class="app-shell">
+  <datalist id="model-service-list"></datalist>
+  <section class="account-entry hidden" id="account-entry">
+    <form class="panel account-login" id="account-login">
+      <span class="brand-mark">印</span>
+      <h1 id="account-entry-title">登录印物工作台</h1>
+      <div class="field" id="login-email-field"><label for="login-email">邮箱</label><input id="login-email" type="email" autocomplete="username" maxlength="254" required></div>
+      <div class="field"><label for="login-password">密码</label><input id="login-password" type="password" autocomplete="current-password" required minlength="12" maxlength="128"></div>
+      <button class="button-primary full-button" id="login-submit">登录</button>
+      <p class="form-message" id="login-message" role="status"></p>
+    </form>
+  </section>
+  <div class="app-shell hidden" id="workspace">
     <aside class="sidebar">
       <a class="brand" href="#design" aria-label="印物工作台首页">
         <span class="brand-mark">印</span>
@@ -21,6 +33,7 @@
         <button class="nav-item active" data-screen="design"><span class="nav-icon">◈</span>设计工作台</button>
         <button class="nav-item" data-screen="artworks"><span class="nav-icon">▦</span>作品列表<span class="nav-count" id="artwork-count">0</span></button>
         <button class="nav-item" data-screen="models"><span class="nav-icon">⚙</span>模型配置</button>
+        <button class="nav-item hidden" data-screen="accounts" id="admin-nav"><span class="nav-icon">◎</span>账号管理</button>
         <button class="nav-item" data-screen="delivery"><span class="nav-icon">⇧</span>交付导出</button>
         <button class="nav-item" data-screen="export-settings" aria-label="导出设置" title="导出设置"><span class="nav-icon">↓</span>导出设置</button>
       </nav>
@@ -39,7 +52,8 @@
         <div class="crumb"><span>印物工作台</span><b>/</b><strong id="page-crumb">设计工作台</strong></div>
         <div class="top-actions">
           <span class="template-pill"><i></i> 天眼阶梯模板</span>
-          <button class="avatar" title="本机工作区">本</button>
+          <span class="account-summary hidden" id="account-summary"></span>
+          <button type="button" class="button-secondary small-button hidden" id="sign-out">退出</button>
         </div>
       </header>
 
@@ -115,7 +129,7 @@
       <section class="screen" id="screen-models">
         <div class="page-heading"><div><div class="eyebrow">MODEL CONNECTIONS</div><h1>模型配置</h1><p>保存图片模型连接信息，并测试 API 地址与鉴权连通性。</p></div><button class="button-primary" id="add-profile">＋ 添加配置</button></div>
         <div class="model-layout">
-          <section class="panel profile-list-panel"><div class="panel-heading"><div><span class="step">01</span><h2>已保存配置</h2></div></div><div class="profile-list" id="profile-list"></div><div class="credential-note"><span>⌑</span><div><strong>Key 由本机系统凭据保护</strong><p>API Key 保存在 Windows 凭据管理器中，不回传到浏览器，也不会写入项目文件。</p></div></div></section>
+          <section class="panel profile-list-panel"><div class="panel-heading"><div><span class="step">01</span><h2>已保存配置</h2></div></div><div class="profile-list" id="profile-list"></div><div class="credential-note"><span>⌑</span><div><strong>API Key 保存在工作台服务端</strong><p>页面只显示密钥保存状态。</p></div></div></section>
           <section class="panel model-form-panel"><div class="panel-heading"><div><span class="step">02</span><h2 id="profile-form-title">配置连接</h2></div><span class="tag tag-green">本机保存</span></div>
             <form id="profile-form">
               <input type="hidden" id="profile-id">
@@ -123,7 +137,11 @@
               <div class="field"><label for="provider-type">接口类型</label><select id="provider-type"></select></div>
               <div class="field"><label for="base-url">API 地址</label><input id="base-url" type="url" required placeholder="https://api.example.com/v1"></div>
               <div class="field"><label for="model-id">模型 ID</label><input id="model-id" required placeholder="输入服务端模型名称"></div>
-              <div class="field"><label for="api-key">API Key</label><input id="api-key" type="password" autocomplete="new-password" placeholder="填写后保存到 Windows 凭据管理器"></div>
+              <div class="field-row" id="generation-pricing">
+                <div class="field"><label for="generation-cost">单次估价 ¥</label><input id="generation-cost" type="number" min="0.000001" step="any"></div>
+                <div class="field"><label for="generation-max-cost">单次最高费用 ¥</label><input id="generation-max-cost" type="number" min="0.000001" step="any"></div>
+              </div>
+              <div class="field"><label for="api-key">API Key</label><input id="api-key" type="password" autocomplete="new-password" placeholder="输入模型 API Key"></div>
               <div class="key-state" id="key-state"><i></i><span>未保存 API Key</span></div>
               <div class="form-actions"><button class="button-primary" type="submit">保存配置</button><button class="button-secondary" type="button" id="test-connection">测试连通性</button><button class="button-danger" type="button" id="delete-profile">删除</button></div>
               <div class="form-message" id="model-message" role="status"></div>
@@ -138,10 +156,43 @@
             <div class="field"><label for="repair-model-id">修图模型 ID</label><input id="repair-model-id" placeholder="支持图片输入和编辑的模型"></div>
             <div class="field"><label for="repair-api-key">API Key</label><input id="repair-api-key" type="password" autocomplete="new-password" placeholder="留空保留已保存密钥"></div>
             <div class="field"><label for="repair-cost">单次修图估价（人民币）</label><input id="repair-cost" type="number" min="0.01" max="2" step="0.01" value="0.5"></div>
+            <div class="field"><label for="repair-max-cost">单次修图最高费用 ¥</label><input id="repair-max-cost" type="number" min="0.000001" max="2" step="any"></div>
             <div class="key-state" id="repair-key-state"><i></i><span>未保存 API Key</span></div>
             <div class="form-actions"><button class="button-primary" id="save-repair-model">保存修图配置</button><button class="button-secondary" id="test-repair-model">测试连接</button><button class="button-danger" id="delete-repair-model">删除</button></div>
             <div class="form-message" id="repair-model-message" role="status"></div>
           </section>
+        </div>
+      </section>
+
+      <section class="screen" id="screen-accounts">
+        <div class="page-heading"><div><h1>账号管理</h1><p>开通账号、设置有效期与模型额度。</p></div></div>
+        <div class="account-layout">
+          <form class="panel account-panel" id="member-form">
+            <h2 id="member-form-title">邀请使用者</h2>
+            <div class="field" id="member-email-field"><label for="member-email">使用者邮箱</label><input id="member-email" type="email" required></div>
+            <div class="field" id="member-duration-field"><label for="member-duration">有效期</label><select id="member-duration"><option value="7">激活后 7 天</option><option value="30">激活后 30 天</option><option value="">指定截止时间</option></select></div>
+            <div class="field hidden" id="member-cutoff-field"><label for="member-cutoff">截止时间（北京时间）</label><input id="member-cutoff" type="datetime-local"></div>
+            <div class="field"><label for="member-billing">模型费用</label><select id="member-billing"><option value="shared">使用共享模型</option><option value="own">使用者自带 API Key</option></select></div>
+            <div class="field"><label for="member-daily">每日任务上限</label><input id="member-daily" type="number" min="0" max="10000" required value="10"></div>
+            <div id="member-shared">
+              <div class="field"><label for="member-budget">累计共享预算 ¥</label><input id="member-budget" type="number" min="0" step="any" value="10"></div>
+              <fieldset><legend>允许使用的共享生图模型</legend><div id="member-models"></div>
+                <label class="check-field"><input type="checkbox" id="member-repair">启用共享来图修整</label>
+              </fieldset>
+            </div>
+            <div class="form-actions"><button class="button-primary" id="member-save">生成邀请</button><button type="button" class="button-secondary hidden" id="member-new">新邀请</button></div>
+          </form>
+          <div class="panel account-panel">
+            <h2>使用者</h2>
+            <p class="form-message" id="member-message" role="status"></p>
+            <div class="field hidden" id="member-link-field"><label for="member-link">一次性链接（48 小时有效）</label><input id="member-link" readonly><button class="button-secondary" id="copy-member-link">复制链接</button></div>
+            <div id="member-list"></div>
+            <div class="hidden" id="member-actions">
+              <div class="field"><label for="member-renew-days">续期天数</label><input id="member-renew-days" type="number" min="1" max="3650" value="30"></div>
+              <div class="form-actions" id="member-action-buttons"></div>
+              <div id="member-ledger"></div>
+            </div>
+          </div>
         </div>
       </section>
 

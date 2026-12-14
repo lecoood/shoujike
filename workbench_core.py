@@ -63,6 +63,8 @@ class ModelProfile:
     base_url: str
     model: str
     provider_type: str = "openai_images"
+    estimated_cost_rmb: float | None = None
+    max_cost_rmb: float | None = None
 
 
 @dataclass
@@ -72,6 +74,7 @@ class RepairProfile:
     base_url: str
     model: str
     estimated_cost_rmb: float
+    max_cost_rmb: float | None = None
 
 
 _SUBJECT_SEGMENTER = None

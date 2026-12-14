@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import time
 from io import BytesIO
 from typing import Any
@@ -246,6 +247,7 @@ def _submit_sync(
     headers: dict[str, str],
     payload: dict[str, Any],
     stream: bool = False,
+    report_cost=None,
 ) -> Image.Image:
     response = requests.post(endpoint, headers=headers, json=payload, timeout=(15, 180), stream=stream)
     if not response.ok:
@@ -264,6 +266,7 @@ def _submit_sync(
                 event = json.loads(data)
             except json.JSONDecodeError:
                 continue
+            _report_cost(event, report_cost)
             choices = event.get("choices", [])
             if choices:
                 delta = choices[0].get("delta", {})
@@ -276,6 +279,7 @@ def _submit_sync(
                 raise ValueError(str(event["error"]))
         raise ValueError("模型流已结束，但没有返回最终图片 URL。")
     payload = _check_response(response)
+    _report_cost(payload, report_cost)
     image = _image_from_response(payload)
     if image is None:
         raise ValueError("图片接口已响应，但响应中没有可读取的图片 URL 或 Base64 数据。")
@@ -289,12 +293,14 @@ def _poll_task(
     provider_type: str,
     timeout_seconds: int = POLL_TIMEOUT_SECONDS,
     poll_interval: float = POLL_INTERVAL_SECONDS,
+    report_cost=None,
 ) -> Image.Image:
     task_url = endpoint.rstrip("/") + "/" + quote(task_id, safe="")
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         response = requests.get(task_url, headers=headers, timeout=30)
         payload = _check_response(response)
+        _report_cost(payload, report_cost)
         if provider_type == "tokenhub_wand":
             status = str(payload.get("status", "")).lower()
             if status == "completed":
@@ -320,27 +326,28 @@ def _poll_task(
     raise TimeoutError("图片生成任务等待超过 5 分钟，请在错误提示中记录任务 ID 后重试。")
 
 
-def generate_image(provider_type: str, base_url: str, model: str, api_key: str, prompt: str) -> Image.Image:
+def generate_image(provider_type: str, base_url: str, model: str, api_key: str, prompt: str, *, report_cost=None) -> Image.Image:
     endpoint = provider_request_url(provider_type, base_url)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = build_request_payload(provider_type, model, prompt)
     if provider_type == "tokenhub_hy":
-        return _submit_sync(endpoint, headers, payload, stream=True)
+        return _submit_sync(endpoint, headers, payload, stream=True, report_cost=report_cost)
     if provider_type in {"tokenhub_seedream", "openai_images"}:
-        return _submit_sync(endpoint, headers, payload)
+        return _submit_sync(endpoint, headers, payload, report_cost=report_cost)
     response = requests.post(endpoint, headers=headers, json=payload, timeout=(15, 180))
     submitted = _check_response(response)
+    _report_cost(submitted, report_cost)
     if provider_type == "tokenhub_wand":
         task_id = submitted.get("task_id")
         if not task_id:
             raise ValueError("WAND 提交响应没有 task_id。")
-        return _poll_task(tokenhub_url(base_url, "wand/vega-images/tasks"), headers, task_id, provider_type)
+        return _poll_task(tokenhub_url(base_url, "wand/vega-images/tasks"), headers, task_id, provider_type, report_cost=report_cost)
     if provider_type == "tokenhub_kling":
         data = submitted.get("data", {})
         task_id = data.get("task_id") if isinstance(data, dict) else None
         if not task_id:
             raise ValueError("Kling 提交响应没有 data.task_id。")
-        return _poll_task(tokenhub_url(base_url, "wand/kling-image/tasks"), headers, task_id, provider_type)
+        return _poll_task(tokenhub_url(base_url, "wand/kling-image/tasks"), headers, task_id, provider_type, report_cost=report_cost)
     raise ValueError(f"不支持的图片接口类型：{provider_type}")
 
 
@@ -351,6 +358,8 @@ def edit_image(
     prompt: str,
     image: Image.Image,
     mask: Image.Image,
+    *,
+    report_cost=None,
 ) -> tuple[Image.Image, float | None]:
     endpoint = openai_image_edit_url(base_url)
     image_buffer = BytesIO()
@@ -377,10 +386,21 @@ def edit_image(
     if not response.ok:
         raise ValueError(format_api_error(response))
     payload = _check_response(response)
+    actual_cost = _report_cost(payload, report_cost)
     edited = _image_from_response(payload)
     if edited is None:
         raise ValueError("图片编辑接口已响应，但没有返回可读取的图片。")
+    return edited, actual_cost
 
+
+def _report_cost(payload, callback):
+    cost = _cost_rmb(payload)
+    if cost is not None and callback:
+        callback(cost)
+    return cost
+
+
+def _cost_rmb(payload):
     actual_cost = payload.get("cost_rmb")
     usage = payload.get("usage")
     if actual_cost is None and isinstance(usage, dict):
@@ -392,10 +412,10 @@ def edit_image(
         if isinstance(billing, dict) and str(billing.get("currency", "")).upper() in {"CNY", "RMB"}:
             actual_cost = billing.get("amount")
     try:
-        parsed_cost = max(0.0, float(actual_cost)) if actual_cost is not None else None
+        parsed_cost = float(actual_cost)
     except (TypeError, ValueError):
-        parsed_cost = None
-    return edited, parsed_cost
+        return None
+    return parsed_cost if math.isfinite(parsed_cost) and parsed_cost >= 0 else None
 
 
 def probe_image_edit_endpoint(base_url: str, api_key: str) -> tuple[bool, str]:

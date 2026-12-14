@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -123,6 +124,245 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(len(template["scenes"]), 8)
         rejected = self.request("GET", "/api/health", headers={"Host": "outside.example"})
         self.assertEqual(rejected.status_code, 403)
+
+    def test_member_lifecycle_and_private_resources(self):
+        store = web_server.accounts()
+        store.initialize()
+        password = "example-password-123"
+        store.bootstrap("admin@example.test", password)
+        legacy_id = "existing-work"
+        folder = web_server.PROJECT_DIR / legacy_id
+        folder.mkdir(parents=True)
+        image = folder / "artwork.png"
+        Image.new("RGB", (64, 128), "red").save(image)
+        web_server._save_artwork(web_server.Artwork(
+            legacy_id, "Existing", "", "legacy", "demo", "demo", "细腻纹理", [], "满版", "now", str(image)
+        ))
+        web_server.EXPORT_DIR.mkdir()
+        (web_server.EXPORT_DIR / "old.zip").write_bytes(b"old package")
+
+        def session(email):
+            client = requests.Session()
+            client.headers["Origin"] = self.base_url
+            response = client.post(self.base_url + "/api/auth/login", json={"email": email, "password": password})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.addCleanup(client.close)
+            return client
+
+        def post(client, path, **body):
+            return client.post(self.base_url + path, json=body)
+
+        def token(response):
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["url"].split("=", 1)[1]
+
+        self.assertEqual(self.request("GET", "/api/artworks").status_code, 401)
+        admin = session("admin@example.test")
+        self.assertEqual(admin.get(self.base_url + f"/api/artworks/{legacy_id}/image").status_code, 200)
+        self.assertEqual(admin.get(self.base_url + "/api/exports/old.zip").status_code, 200)
+        old = token(post(admin, "/api/admin/accounts", email="one@example.test"))
+        post(admin, "/api/admin/accounts", email="two@example.test", billing="own").raise_for_status()
+        members = admin.get(self.base_url + "/api/admin/accounts").json()
+        one, two = [member["id"] for member in members]
+        first = token(post(admin, f"/api/admin/accounts/{one}/invite"))
+        second = token(post(admin, f"/api/admin/accounts/{two}/invite"))
+        redeem = "/api/auth/redeem"
+        self.assertEqual(post(admin, redeem, token=old, kind="activate", password=password).status_code, 400)
+        with patch("accounts.now", return_value=web_server.now() + 48 * 3600):
+            self.assertEqual(post(admin, redeem, token=first, kind="activate", password=password).status_code, 400)
+        for link in (first, second):
+            self.assertEqual(post(admin, redeem, token=link, kind="activate", password=password).status_code, 200)
+            self.assertEqual(post(admin, redeem, token=link, kind="activate", password=password).status_code, 400)
+        member = session("one@example.test")
+        other = session("two@example.test")
+        self.assertEqual(member.get(self.base_url + "/api/artworks").json(), [])
+        self.assertEqual(member.get(self.base_url + "/api/admin/accounts").status_code, 403)
+        self.assertEqual(member.put(self.base_url + "/api/models", json={"profiles": []}).status_code, 403)
+        self.assertEqual(member.get(self.base_url + f"/api/artworks/{legacy_id}/image").status_code, 404)
+        self.assertEqual(member.get(self.base_url + "/api/exports/old.zip").status_code, 404)
+        profile = {"profile_id": "same", "provider_type": "openai_images", "name": "test",
+                   "model": "image-model", "base_url": "https://api.openai.com/v1", "api_key": "private-key"}
+        result = other.put(self.base_url + "/api/models", json={"profiles": [profile]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertNotIn("private-key", result.text)
+        self.assertIn(f"member:{two}:same", self.keys)
+        invalid = other.put(self.base_url + "/api/models", json={"profiles": [{**profile, "base_url": "http://127.0.0.1"}]})
+        self.assertEqual(invalid.status_code, 400)
+        member.put(self.base_url + "/api/draft", json={"prompt": "private draft"}).raise_for_status()
+        self.assertEqual(other.get(self.base_url + "/api/draft").json(), {})
+        account = store.member_usage(one)
+        with store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET expires_at=? WHERE id=?", (web_server.now() - 1, one))
+        self.assertEqual(member.get(self.base_url + "/api/account/usage").json()["status"], "retrieval")
+        self.assertEqual(member.put(self.base_url + "/api/draft", json={}).status_code, 403)
+        self.assertEqual(post(member, "/api/generations").status_code, 403)
+        with patch("web_server.now", return_value=web_server.now() + 7 * 86400):
+            self.assertEqual(member.get(self.base_url + "/api/artworks").status_code, 403)
+        post(admin, f"/api/admin/accounts/{one}/renew", days=30).raise_for_status()
+        self.assertGreater(store.member_usage(one)["expires_at"], account["expires_at"])
+        reset = token(post(admin, f"/api/admin/accounts/{one}/reset"))
+        post(admin, redeem, token=reset, kind="reset", password=password).raise_for_status()
+        self.assertEqual(member.get(self.base_url + "/api/artworks").status_code, 401)
+        member = session("one@example.test")
+        post(admin, f"/api/admin/accounts/{one}/disable").raise_for_status()
+        self.assertEqual(member.get(self.base_url + "/api/artworks").status_code, 401)
+
+    def test_quota_reservation_and_recovery_after_service_restart(self):
+        store = web_server.accounts()
+        store.initialize()
+        link = store.invite("member@example.test", 7, None, "shared", 10, 1_000_000, ["model"], True)
+        store.redeem(link, "example-password-123", "activate")
+        member = store.members()[0]
+        account_id = member["id"]
+
+        def submit(number):
+            job_id = str(number)
+            try:
+                store.submit(account_id, {"job_id": job_id, "status": "queued"}, 600_000, "shared")
+            except web_server.HTTPException as exc:
+                self.assertEqual(exc.status_code, 429)
+                return None
+            return job_id
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            accepted = [job_id for job_id in pool.map(submit, range(5)) if job_id is not None]
+        self.assertEqual(len(accepted), 1)
+        job_id = accepted[0]
+        store.save_job({"job_id": job_id, "status": "running"})
+        store.start_charge(job_id, 1, 600_000, "model", True)
+        store.initialize()
+        self.assertEqual(store.job(account_id, job_id)["status"], "failed")
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["spent_rmb"], 0.6)
+        self.assertEqual(usage["charges"][0]["state"], "unknown")
+        store.submit(account_id, {"job_id": "pending", "status": "queued"}, 400_000, "shared")
+        with store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET expires_at=? WHERE id=?", (web_server.now() - 1, account_id))
+        store.cancel_inactive()
+        self.assertEqual(store.job(account_id, "pending")["status"], "cancelled")
+        self.assertEqual(store.member_usage(account_id)["reserved_rmb"], 0)
+
+    def test_shared_generation_accounts_for_actual_provider_cost(self):
+        settings = self.save_seedream_profile()
+        store = web_server.accounts()
+        store.initialize()
+        store.bootstrap("admin@example.test", "example-password-123")
+        data = web_server.load_json(web_server.SETTINGS_PATH, {})
+        data["profiles"][0].update(estimated_cost_rmb=0.25, max_cost_rmb=0.6)
+        web_server.save_json(web_server.SETTINGS_PATH, data)
+        profile_id = settings["active_profile"]
+        link = store.invite("member@example.test", 7, None, "shared", 10, 1_000_000, [profile_id], False)
+        store.redeem(link, "example-password-123", "activate")
+        member = store.members()[0]
+        cookie = {web_server.SESSION_COOKIE: store.login("member@example.test", "example-password-123", "tests")}
+        headers = {"Origin": self.base_url}
+
+        def mocked_image(*_args, report_cost):
+            report_cost(0.5)
+            return Image.new("RGBA", (64, 128), "red")
+
+        with patch.object(web_server, "generate_image", side_effect=mocked_image):
+            response = self.request("POST", "/api/generations", headers=headers, cookies=cookie,
+                                    json={"prompt": "blue circle", "profile_id": profile_id,
+                                          "style": web_server.STYLE_OPTIONS[0], "placement": "满版"})
+            self.assertEqual(response.status_code, 200, response.text)
+            job_id = response.json()["job_id"]
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                job = store.job(member["id"], job_id)
+                if job["status"] in {"succeeded", "failed"}:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(job["status"], "succeeded", job)
+            self.assertFalse(job["preview_errors"], job)
+        usage = store.member_usage(member["id"])
+        self.assertEqual(usage["spent_rmb"], 0.5)
+        self.assertEqual(usage["charges"][0]["state"], "actual")
+        self.assertEqual(usage["daily_used"], 1)
+        self.assertEqual(self.request("POST", "/api/generations", headers=headers, cookies=cookie,
+                                      json={"prompt": "next", "profile_id": profile_id,
+                                            "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}).status_code, 429)
+        export = self.request("POST", f"/api/artworks/{job['artwork_id']}/export", headers=headers, cookies=cookie,
+                              json={"product_id": "SHARED-CASE"})
+        self.assertEqual(export.status_code, 200, export.text)
+        url = export.json()["download_url"]
+        result = self.request("GET", url, cookies=cookie)
+        self.assertEqual(result.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(result.content)) as package:
+            self.assertEqual(len([name for name in package.namelist() if name.endswith(".jpg")]), 8)
+            with Image.open(io.BytesIO(package.read("SHARED-CASE/SHARED-CASE_print.tif"))) as image:
+                self.assertEqual(image.size, (1618, 3289))
+                self.assertEqual(image.info["dpi"], (500, 500))
+        admin = store.login("admin@example.test", "example-password-123", "tests")
+        self.assertEqual(self.request("GET", url, cookies={web_server.SESSION_COOKIE: admin}).status_code, 404)
+
+    def test_member_repair_uses_own_key_and_stops_retry_after_disable(self):
+        store = web_server.accounts()
+        store.initialize()
+        password = "example-password-123"
+        link = store.invite("member@example.test", 7, None, "own", 10, 0, [], False)
+        store.redeem(link, password, "activate")
+        account_id = store.members()[0]["id"]
+        token = store.login("member@example.test", password, "tests")
+        cookie = {web_server.SESSION_COOKIE: token}
+        headers = {"Origin": self.base_url}
+        saved = self.request("PUT", "/api/repair-model", cookies=cookie, headers=headers, json={
+            "profile_id": "repair", "name": "Own repair", "model": "image-model",
+            "base_url": "https://api.openai.com/v1", "api_key": "own-key",
+            "estimated_cost_rmb": 0.5, "max_cost_rmb": 0.7,
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertIn(f"member:{account_id}:customer-image-repair:repair", self.keys)
+        source = io.BytesIO()
+        prepared = Image.new("RGBA", (1132, 2264), "red")
+        prepared.resize((64, 128)).save(source, format="PNG")
+        mask = Image.new("L", prepared.size, 255)
+
+        def edit(base_url, model, key, *_args, **_options):
+            self.assertEqual(key, "own-key")
+            store.change_member(account_id, "disable", None)
+            store.cancel_waiting(account_id)
+            store.change_member(account_id, "enable", None)
+            return prepared, 0.4
+
+        with patch.object(web_server, "edit_image", side_effect=edit) as editing, \
+             patch.object(web_server, "segment_customer_subject", return_value=(mask, (0, 0, 64, 128), 0.2)), \
+             patch.object(web_server, "compose_customer_subject", return_value=(prepared, mask)), \
+             patch.object(web_server, "validate_customer_image", return_value=(False, {"within_size_cap": False}, mask)):
+            response = self.request("POST", "/api/customer-images", headers=headers, cookies=cookie,
+                                    files={"file": ("customer.png", source.getvalue(), "image/png")})
+            self.assertEqual(response.status_code, 200, response.text)
+            job_id = response.json()["job_id"]
+            end = time.monotonic() + 15
+            while time.monotonic() < end:
+                job = store.job(account_id, job_id)
+                if job["status"] == "failed":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(job["status"], "failed", job)
+            editing.assert_called_once()
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["spent_rmb"], 0)
+        self.assertEqual(usage["charges"][0]["state"], "actual")
+        self.assertEqual(usage["charges"][0]["amount"], 400_000)
+        self.assertEqual(self.request("GET", "/api/artworks", cookies=cookie).status_code, 401)
+
+    def test_public_accounts_require_https_and_set_secure_session_cookie(self):
+        store = web_server.accounts()
+        store.initialize()
+        password = "example-password-123"
+        store.bootstrap("admin@example.test", password)
+        with patch.dict(os.environ, {"IMPRINT_PUBLIC_URL": "https://studio.example.test"}):
+            headers = {"Host": "studio.example.test", "Origin": "https://studio.example.test"}
+            login = {"email": "admin@example.test", "password": password}
+            self.assertEqual(self.request("POST", "/api/auth/login", headers=headers, json=login).status_code, 403)
+            headers["X-Forwarded-Proto"] = "https"
+            wrong_origin = self.request("POST", "/api/auth/login", headers={**headers, "Origin": "https://other.test"}, json=login)
+            self.assertEqual(wrong_origin.status_code, 403)
+            response = self.request("POST", "/api/auth/login", headers=headers, json=login)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIn("Secure", response.headers["Set-Cookie"])
+            self.assertIn("HttpOnly", response.headers["Set-Cookie"])
 
     def test_prompt_preview_uses_the_shared_camera_safe_prompt_builder(self):
         response = self.request(

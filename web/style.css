@@ -960,3 +960,19 @@ input[type=range]{width:100%;
 .crumb{gap:7px;
   font-size:9px}
 }
+.account-entry{min-height:100vh;display:grid;place-items:center;padding:24px}
+.account-login{width:min(100%,390px);padding:28px}
+.account-login h1{font-size:22px;margin:16px 0 24px}
+.account-login .field label,.account-panel .field label{font-size:12px}
+.account-summary{font-size:11px;color:#55695e;text-align:right;overflow-wrap:anywhere}
+.account-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:14px;align-items:start}
+.account-panel{padding:20px;min-width:0}
+.account-panel h2{font-size:16px;margin:0 0 14px;overflow-wrap:anywhere}
+.account-panel fieldset{margin:12px 0;padding:10px;border:1px solid var(--line);border-radius:7px;font-size:12px}
+.account-panel .check-field{margin:5px 0}
+.account-row{margin:5px 0}
+#member-actions{margin-top:14px}
+#member-ledger{max-height:250px;overflow:auto;margin-top:12px;font-size:12px}
+#copy-member-link{align-self:start}
+.charge-line{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)}
+@media(max-width:850px){.account-layout{grid-template-columns:minmax(0,1fr)}.account-summary{font-size:10px}}

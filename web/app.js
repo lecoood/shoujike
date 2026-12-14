@@ -29,6 +29,10 @@ async function api(path, options = {}) {
   const type = response.headers.get("content-type") || "";
   const payload = type.includes("application/json") ? await response.json() : null;
   if (!response.ok) {
+    if ((response.status === 401 || response.headers.get("X-Imprint-Session-Ended")) &&
+        accountInfo && !path.startsWith("/api/auth/")) {
+      location.reload();
+    }
     const message = payload?.detail || payload?.message || `HTTP ${response.status}`;
     throw new Error(typeof message === "string" ? message : JSON.stringify(message));
   }
@@ -59,10 +63,11 @@ function setScreen(name) {
   state.selectedScreen = name;
   document.querySelectorAll(".screen").forEach((screen) => screen.classList.toggle("active", screen.id === `screen-${name}`));
   document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.screen === name));
-  const labels = { design: "设计工作台", artworks: "作品列表", models: "模型配置", delivery: "交付导出", "export-settings": "导出设置" };
+  const labels = { design: "设计工作台", artworks: "作品列表", models: "模型配置", accounts: "账号管理", delivery: "交付导出", "export-settings": "导出设置" };
   $("page-crumb").textContent = labels[name] || "设计工作台";
   if (name === "artworks") renderArtworks();
   if (name === "delivery") fillDeliverySelect();
+  if (name === "accounts") loadMembers();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -155,6 +160,8 @@ function clearProfileForm() {
   $("provider-type").value = active?.provider_type || state.providers[0]?.id || "";
   $("base-url").value = "";
   $("model-id").value = "";
+  $("generation-cost").value = "";
+  $("generation-max-cost").value = "";
   $("api-key").value = "";
   $("profile-form-title").textContent = "新建模型配置";
   $("key-state").className = "key-state";
@@ -171,11 +178,13 @@ function loadProfileIntoForm(profileId) {
   $("provider-type").value = profile.provider_type;
   $("base-url").value = profile.base_url;
   $("model-id").value = profile.model;
+  $("generation-cost").value = profile.estimated_cost_rmb ?? "";
+  $("generation-max-cost").value = profile.max_cost_rmb ?? "";
   $("api-key").value = "";
-  $("api-key").placeholder = profile.has_api_key ? "已保存。留空可保留当前 Key" : "填写后保存到 Windows 凭据管理器";
+  $("api-key").placeholder = profile.has_api_key ? "已保存。留空可保留当前 Key" : "填写模型 API Key";
   $("profile-form-title").textContent = profile.name;
   $("key-state").className = `key-state ${profile.has_api_key ? "saved" : ""}`;
-  $("key-state").innerHTML = `<i></i><span>${profile.has_api_key ? "API Key 已保存在 Windows 凭据管理器" : "未保存 API Key"}</span>`;
+  $("key-state").innerHTML = `<i></i><span>${profile.has_api_key ? "API Key 已保存" : "未保存 API Key"}</span>`;
   $("delete-profile").disabled = false;
   setMessage("model-message", "");
   renderProfiles(profileId);
@@ -209,6 +218,8 @@ async function saveProfile(event) {
     provider_type: $("provider-type").value,
     base_url: $("base-url").value.trim(),
     model: $("model-id").value.trim(),
+    estimated_cost_rmb: $("generation-cost").value,
+    max_cost_rmb: $("generation-max-cost").value,
     api_key: $("api-key").value.trim(),
   };
   const profiles = state.profiles.filter((item) => item.profile_id !== profileId).map((item) => ({
@@ -217,6 +228,8 @@ async function saveProfile(event) {
     provider_type: item.provider_type,
     base_url: item.base_url,
     model: item.model,
+    estimated_cost_rmb: item.estimated_cost_rmb,
+    max_cost_rmb: item.max_cost_rmb,
   }));
   profiles.push(profile);
   try {
@@ -228,9 +241,9 @@ async function saveProfile(event) {
     state.activeProfile = saved.active_profile;
     $("api-key").value = "";
     $("api-key").placeholder = "已保存。留空可保留当前 Key";
-    setMessage("model-message", "配置已保存，Key 留存在 Windows 凭据管理器。", "success");
     loadProfileIntoForm(profileId);
     renderProfiles(profileId);
+    setMessage("model-message", "模型配置已保存。", "success");
     showToast("模型配置已保存");
   } catch (error) {
     setMessage("model-message", error.message, "error");
@@ -248,6 +261,8 @@ async function deleteProfile() {
     provider_type: item.provider_type,
     base_url: item.base_url,
     model: item.model,
+    estimated_cost_rmb: item.estimated_cost_rmb,
+    max_cost_rmb: item.max_cost_rmb,
   }));
   try {
     const saved = await api("/api/models", { method: "PUT", body: JSON.stringify({ profiles, active_profile: state.activeProfile }) });
@@ -288,6 +303,7 @@ function fillRepairModelForm(profile) {
   $("repair-api-key").value = "";
   $("repair-api-key").placeholder = profile?.has_api_key ? "已保存。留空以保留当前 Key" : "填写修图模型 API Key";
   $("repair-cost").value = profile?.estimated_cost_rmb ?? 0.5;
+  $("repair-max-cost").value = profile?.max_cost_rmb ?? "";
   $("repair-key-state").classList.toggle("saved", Boolean(profile?.has_api_key));
   $("repair-key-state").querySelector("span").textContent = profile?.has_api_key ? "API Key 已保存" : "未保存 API Key";
 }
@@ -299,6 +315,7 @@ async function saveRepairModel(showNotice = true) {
     base_url: $("repair-base-url").value.trim(),
     model: $("repair-model-id").value.trim(),
     estimated_cost_rmb: Number($("repair-cost").value),
+    max_cost_rmb: $("repair-max-cost").value,
     api_key: $("repair-api-key").value.trim(),
   };
   const result = await api("/api/repair-model", { method: "PUT", body: JSON.stringify(payload) });
@@ -427,7 +444,7 @@ function renderSceneGrid() {
   grid.querySelectorAll(".scene-card").forEach((card) => {
     card.addEventListener("click", () => openScene(Number(card.dataset.scene)));
   });
-  $("render-all").disabled = !state.selectedArtwork;
+  $("render-all").disabled = !state.selectedArtwork || retrievalOnly();
 }
 
 function openScene(index) {
@@ -438,7 +455,7 @@ function openScene(index) {
   const name = state.template?.scenes?.[index - 1]?.name || `场景 ${index}`;
   const ready = state.selectedArtwork?.previews?.find((item) => item.index === index)?.ready;
   $("scene-caption").textContent = `${String(index).padStart(2, "0")} · ${name}${ready ? " · 成品预览" : " · 原始场景"}`;
-  $("rerender-scene").classList.toggle("hidden", !state.selectedArtwork);
+  $("rerender-scene").classList.toggle("hidden", !state.selectedArtwork || retrievalOnly());
   $("scene-dialog").showModal();
 }
 
@@ -479,8 +496,8 @@ function renderSelectedArtwork() {
     $("selected-thumb").innerHTML = "<span>✦</span>";
     $("print-art").removeAttribute("src");
   }
-  ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"].forEach((id) => { $(id).disabled = !hasArtwork; });
-  $("reuse-work").disabled = !hasArtwork;
+  ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"].forEach((id) => { $(id).disabled = !hasArtwork || retrievalOnly(); });
+  $("reuse-work").disabled = !hasArtwork || retrievalOnly();
   $("open-delivery").disabled = !hasArtwork;
   $("render-all").disabled = !hasArtwork;
   renderSceneGrid();
@@ -491,14 +508,14 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
   try {
     let artwork = state.artworks.find((item) => item.artwork_id === artworkId)
       || await api(`/api/artworks/${encodeURIComponent(artworkId)}`);
-    if (artwork.preview_renderer_version !== state.template?.renderer_version) {
+    if (!retrievalOnly() && artwork.preview_renderer_version !== state.template?.renderer_version) {
       setMessage("design-message", "正在用新的主体安全规则更新这张作品的画布和 8 张预览，不会重新调用模型…");
       artwork = await api(`/api/artworks/${encodeURIComponent(artworkId)}/previews`, { method: "POST", body: "{}" });
       state.artworks = state.artworks.map((item) => item.artwork_id === artwork.artwork_id ? artwork : item);
     }
     state.selectedArtwork = artwork;
     renderSelectedArtwork();
-    if (restorePrompt) {
+    if (restorePrompt && !retrievalOnly()) {
       $("prompt").value = state.selectedArtwork.prompt;
       $("style").value = state.selectedArtwork.style;
       $("placement").value = state.selectedArtwork.placement;
@@ -572,6 +589,7 @@ async function renderOneScene(index) {
 }
 
 function generationStatusLabel(job) {
+  if (job.status === "cancelled") return "已取消";
   if (job.status === "queued") return "\u6392\u961f\u4e2d";
   if (job.status === "succeeded") return "\u5df2\u5b8c\u6210";
   if (job.status === "failed") return "\u5931\u8d25";
@@ -592,7 +610,7 @@ function renderGenerationJobs() {
   container.classList.toggle("hidden", jobs.length === 0);
   container.innerHTML = jobs.map((job) => {
     const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
-    const terminal = job.status === "succeeded" || job.status === "failed";
+    const terminal = ["succeeded", "failed", "cancelled"].includes(job.status);
     const message = job.message || (job.status === "failed" ? "\u4efb\u52a1\u5931\u8d25\u3002" : "\u7b49\u5f85\u5904\u7406\u2026");
     const customer = job.job_type === "customer_image";
     const budget = Number(job.budget_rmb ?? 2);
@@ -647,12 +665,17 @@ async function pollGenerationJobs() {
   if (state.pollingJobs) return;
   state.pollingJobs = true;
   try {
-    const activeJobs = await api("/api/generations");
-    activeJobs.forEach(upsertGenerationJob);
+    const jobs = await api("/api/generations");
+    for (const job of jobs) await applyGenerationUpdate(job);
     const trackedJobs = state.generationJobs.filter((job) => job.status === "queued" || job.status === "running");
     const results = await Promise.allSettled(trackedJobs.map((job) => api(`/api/generations/${job.job_id}`)));
     for (const result of results) {
       if (result.status === "fulfilled") await applyGenerationUpdate(result.value);
+    }
+    if (!state.generationJobs.some((job) => ["queued", "running"].includes(job.status))) {
+      window.clearInterval(state.jobTimer);
+      state.jobTimer = null;
+      await refreshAccountUsage();
     }
   } catch (error) {
     setMessage("design-message", `任务状态读取失败：${error.message}`, "error");
@@ -725,7 +748,7 @@ function renderArtworks() {
       <div class="art-body"><h3>${escapeHtml(artwork.title || "未命名作品")}</h3>
         <p>${escapeHtml(artwork.prompt)}</p>
         <div class="art-meta"><span>${escapeHtml(artwork.model)}</span><span>${escapeHtml(new Date(artwork.created_at).toLocaleDateString("zh-CN"))}</span></div>
-        <div class="art-actions"><button class="button-secondary" data-open-artwork="${escapeHtml(artwork.artwork_id)}">打开作品</button><button class="button-primary" data-reuse-artwork="${escapeHtml(artwork.artwork_id)}">复用并渲染</button></div>
+        <div class="art-actions"><button class="button-secondary" data-open-artwork="${escapeHtml(artwork.artwork_id)}">打开作品</button>${retrievalOnly() ? "" : `<button class="button-primary" data-reuse-artwork="${escapeHtml(artwork.artwork_id)}">复用并渲染</button>`}</div>
       </div>
     </article>`).join("");
   $("artwork-empty").classList.toggle("hidden", visible.length > 0);
@@ -785,6 +808,7 @@ function showTemplateOverlay() {
 
 async function initialize() {
   try {
+    if (!await initializeAccount()) return;
     const [models, providers, template, artworks, draft, generationJobs, repairModel] = await Promise.all([
       api("/api/models"), api("/api/providers"), api("/api/templates"), api("/api/artworks"), api("/api/draft"), api("/api/generations"), api("/api/repair-model"),
     ]);
@@ -804,7 +828,7 @@ async function initialize() {
     fillDeliverySelect();
     renderSceneGrid();
     renderGenerationJobs();
-    if (generationJobs.length) startGenerationPolling();
+    if (generationJobs.some((job) => ["queued", "running"].includes(job.status))) startGenerationPolling();
     const currentProfile = state.profiles.find((profile) => profile.profile_id === state.activeProfile) || state.profiles[0];
     if (currentProfile) loadProfileIntoForm(currentProfile.profile_id);
     if (draft) {
@@ -816,8 +840,10 @@ async function initialize() {
       }
     }
     if (!state.profiles.length) {
-      setMessage("design-message", "先在模型配置中保存 API 地址、模型 ID 和 Key，再开始生成。");
+      const shared = accountInfo?.role === "member" && accountInfo.billing === "shared";
+      setMessage("design-message", shared ? "请联系管理员分配共享生图模型。" : "先在模型配置中保存 API 地址、模型 ID 和 Key，再开始生成。");
     }
+    if (accountInfo) window.setInterval(() => refreshAccountUsage().catch(() => {}), 30000);
   } catch (error) {
     document.body.innerHTML = `<main style="max-width:680px;margin:12vh auto;padding:24px;font-family:Arial,sans-serif;color:#34443d"><h1>工作台暂时无法启动</h1><p>${escapeHtml(error.message)}</p><p>请关闭本机服务窗口后重新启动网页工作台。</p></main>`;
   }
