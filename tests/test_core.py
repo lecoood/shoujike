@@ -5,9 +5,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
+from unittest.mock import patch
 
 import app
-from workbench_core import fit_without_cropping, segment_customer_subject, validate_customer_image
+from workbench_core import _make_background_plate, fit_without_cropping, segment_customer_subject, validate_customer_image
 
 
 class PrintWorkflowTests(unittest.TestCase):
@@ -164,14 +165,15 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertEqual(metadata["canvas_size_px"], [1132, 2264])
         self.assertEqual(metadata["measurement_status"], "estimated_from_vendor_reference_image")
 
-    def test_print_canvas_scales_full_artwork_to_80_percent_and_mirrors_background_to_edges(self):
+    def test_print_canvas_scales_subject_to_80_percent_and_never_extends_subject_at_edges(self):
         source = Image.new("RGBA", (300, 600), (245, 245, 245, 255))
         ImageDraw.Draw(source).rectangle((80, 180, 220, 420), fill=(230, 20, 40, 255))
-        artwork = app.Artwork(
-            "id", "title", "prompt", "profile", "model", "template", "style", [], "满版", "now", ""
-        )
+        subject_mask = Image.new("L", source.size, 0)
+        ImageDraw.Draw(subject_mask).rectangle((80, 180, 220, 420), fill=255)
+        artwork = app.Artwork("id", "title", "prompt", "profile", "model", "template", "style", [], "满版", "now", "")
 
-        output = app.fit_print_canvas(source, artwork)
+        with patch("workbench_core._artwork_subject_mask", return_value=subject_mask):
+            output = app.fit_print_canvas(source, artwork)
         pixels = np.asarray(output)
         subject = (pixels[:, :, 0] > 200) & (pixels[:, :, 1] < 80)
         ys, xs = np.where(subject)
@@ -182,16 +184,17 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(ys.min(), round(app.PRINT_HEIGHT * 0.30))
         self.assertLessEqual(ys.max(), round(app.PRINT_HEIGHT * 0.70))
         self.assertTrue(np.allclose(output.getpixel((0, 0)), (245, 245, 245, 255), atol=2))
-        self.assertTrue(np.allclose(
-            output.getpixel((app.PRINT_WIDTH - 1, app.PRINT_HEIGHT - 1)),
-            (245, 245, 245, 255),
-            atol=2,
-        ))
+        self.assertTrue(np.allclose(output.getpixel((app.PRINT_WIDTH - 1, app.PRINT_HEIGHT - 1)), (245, 245, 245, 255), atol=2))
+        self.assertFalse(np.any(subject[:, :round(app.PRINT_WIDTH * 0.08)]))
+        self.assertFalse(np.any(subject[:, -round(app.PRINT_WIDTH * 0.08):]))
         self.assertTrue(np.all(pixels[:, :, 3] == 255))
 
         portrait_source = Image.new("RGBA", (300, 450), (245, 245, 245, 255))
         ImageDraw.Draw(portrait_source).rectangle((80, 150, 220, 300), fill=(230, 20, 40, 255))
-        portrait_output = app.fit_print_canvas(portrait_source, artwork)
+        portrait_mask = Image.new("L", portrait_source.size, 0)
+        ImageDraw.Draw(portrait_mask).rectangle((80, 150, 220, 300), fill=255)
+        with patch("workbench_core._artwork_subject_mask", return_value=portrait_mask):
+            portrait_output = app.fit_print_canvas(portrait_source, artwork)
         portrait_pixels = np.asarray(portrait_output)
         portrait_subject = (portrait_pixels[:, :, 0] > 200) & (portrait_pixels[:, :, 1] < 80)
         portrait_ys, portrait_xs = np.where(portrait_subject)
@@ -201,6 +204,67 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertLessEqual(portrait_xs.max(), round(app.PRINT_WIDTH * 0.70))
         self.assertGreaterEqual(portrait_ys.min(), round(app.PRINT_HEIGHT * 0.30))
         self.assertLessEqual(portrait_ys.max(), round(app.PRINT_HEIGHT * 0.70))
+
+    def test_background_fill_never_repeats_subjects_touching_source_edges(self):
+        source = Image.new("RGBA", (300, 600), (30, 75, 110, 255))
+        draw = ImageDraw.Draw(source)
+        draw.rectangle((0, 220, 54, 300), fill=(235, 20, 30, 255))
+        draw.rectangle((246, 260, 299, 340), fill=(245, 205, 20, 255))
+        subject_mask = Image.new("L", source.size, 0)
+        ImageDraw.Draw(subject_mask).rectangle((0, 220, 54, 300), fill=255)
+        ImageDraw.Draw(subject_mask).rectangle((246, 260, 299, 340), fill=255)
+        artwork = app.Artwork("id", "title", "prompt", "profile", "model", "template", "style", [], "满版", "now", "")
+
+        with patch("workbench_core._artwork_subject_mask", return_value=subject_mask):
+            output = app.fit_print_canvas(source, artwork)
+
+        pixels = np.asarray(output)
+        red = (pixels[:, :, 0] > 180) & (pixels[:, :, 1] < 75)
+        yellow = (pixels[:, :, 0] > 180) & (pixels[:, :, 1] > 140) & (pixels[:, :, 2] < 75)
+        self.assertFalse(np.any(red[:, :150]), "red edge subject leaked into left fill")
+        self.assertFalse(np.any(yellow[:, -150:]), "yellow edge subject leaked into right fill")
+        self.assertGreater(np.count_nonzero(red[:, 160:400]), 0, "original red subject was not preserved")
+        self.assertGreater(np.count_nonzero(yellow[:, -400:-160]), 0, "original yellow subject was not preserved")
+
+    def test_segmentation_fallback_uses_low_detail_fill_without_repeated_subjects(self):
+        source = Image.new("RGBA", (240, 480), (30, 90, 150, 255))
+        ImageDraw.Draw(source).rectangle((0, 190, 36, 280), fill=(255, 0, 0, 255))
+        artwork = app.Artwork("id", "title", "prompt", "profile", "model", "template", "style", [], "满版", "now", "")
+
+        with patch("workbench_core._artwork_subject_mask", return_value=None):
+            output = app.fit_print_canvas(source, artwork)
+
+        pixels = np.asarray(output)
+        crisp_red = (pixels[:, :, 0] > 220) & (pixels[:, :, 1] < 40)
+        self.assertFalse(np.any(crisp_red[:, :150]), "fallback duplicated a crisp subject on the left")
+        self.assertGreater(np.count_nonzero(crisp_red), 0, "fallback should retain the original input image once")
+
+    def test_background_plate_removes_all_masked_subject_pixels_before_extension(self):
+        source = Image.new("RGBA", (240, 480), (35, 90, 145, 255))
+        ImageDraw.Draw(source).rectangle((0, 190, 54, 280), fill=(255, 0, 0, 255))
+        mask = Image.new("L", source.size, 0)
+        ImageDraw.Draw(mask).rectangle((0, 190, 54, 280), fill=255)
+
+        background = _make_background_plate(source, mask)
+        pixels = np.asarray(background)
+        crisp_red = (pixels[:, :, 0] > 220) & (pixels[:, :, 1] < 40)
+        self.assertEqual(background.size, source.size)
+        self.assertFalse(np.any(crisp_red), "inpainted background still contains masked subject pixels")
+        self.assertTrue(np.all(pixels[:, :, 3] == 255))
+
+    def test_transparent_artwork_keeps_empty_background_transparent_after_fit(self):
+        source = Image.new("RGBA", (240, 480), (0, 0, 0, 0))
+        ImageDraw.Draw(source).ellipse((80, 170, 160, 300), fill=(30, 150, 70, 255))
+        mask = source.getchannel("A")
+        artwork = app.Artwork("id", "title", "prompt", "profile", "model", "template", "style", [], "满版", "now", "")
+
+        with patch("workbench_core._artwork_subject_mask", return_value=mask):
+            output = app.fit_print_canvas(source, artwork)
+
+        alpha = np.asarray(output.getchannel("A"))
+        self.assertEqual(alpha.min(), 0)
+        self.assertEqual(alpha.max(), 255)
+        self.assertGreater(np.count_nonzero(alpha), 0)
 
     def test_scene_mapping_preserves_unaffected_logo_region(self):
         scenes = app.ensure_scenes()

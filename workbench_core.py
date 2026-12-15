@@ -11,7 +11,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 from psd_tools import PSDImage
 
 from model_providers import infer_provider_type
@@ -32,7 +32,7 @@ PRINT_DPI = 500
 COMPOSITION_WIDTH = 1132
 COMPOSITION_HEIGHT = 2264
 ARTWORK_AUTOFIT_SCALE = 0.8
-RENDERER_VERSION = "subject-fit-2"
+RENDERER_VERSION = "background-only-extend-2"
 MOCKUP_WIDTH = 1575
 MOCKUP_HEIGHT = 3150
 TEMPLATE_REFERENCE = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
@@ -207,6 +207,41 @@ def mirror_extend_to_canvas(
     return Image.fromarray(extended, "RGBA")
 
 
+def _fallback_background_plate(source: Image.Image, size: tuple[int, int] | None = None) -> Image.Image:
+    """Create a low-detail colour background when local segmentation is unavailable."""
+    size = size or source.size
+    if source.getchannel("A").getextrema()[1] < 250:
+        return Image.new("RGBA", size, (0, 0, 0, 0))
+    pixels = np.asarray(source.convert("RGB"), dtype=np.float32)
+    height, width = pixels.shape[:2]
+    strip_x = max(2, round(width * 0.08))
+    strip_y = max(2, round(height * 0.05))
+    top_left = np.median(pixels[:strip_y, :strip_x], axis=(0, 1))
+    top_right = np.median(pixels[:strip_y, -strip_x:], axis=(0, 1))
+    bottom_left = np.median(pixels[-strip_y:, :strip_x], axis=(0, 1))
+    bottom_right = np.median(pixels[-strip_y:, -strip_x:], axis=(0, 1))
+    vertical = np.linspace(0, 1, height, dtype=np.float32)[:, None, None]
+    left = top_left[None, :] * (1.0 - vertical[:, 0]) + bottom_left[None, :] * vertical[:, 0]
+    right = top_right[None, :] * (1.0 - vertical[:, 0]) + bottom_right[None, :] * vertical[:, 0]
+    across = np.linspace(0, 1, width, dtype=np.float32)[None, :, None]
+    gradient = left[:, None, :] * (1.0 - across) + right[:, None, :] * across
+    sigma = max(2.0, min(size) * 0.02)
+    gradient = cv2.GaussianBlur(gradient, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    return Image.fromarray(np.clip(gradient, 0, 255).astype(np.uint8), "RGB").resize(
+        size, Image.Resampling.BICUBIC
+    ).convert("RGBA")
+
+
+def _edge_feather(size: tuple[int, int], width: int = 64) -> Image.Image:
+    feather = min(width, max(1, min(size) // 3))
+    x = np.minimum(np.arange(size[0]) + 1, np.arange(size[0], 0, -1))
+    y = np.minimum(np.arange(size[1]) + 1, np.arange(size[1], 0, -1))
+    ramp_x = np.clip(x / feather, 0, 1)
+    ramp_y = np.clip(y / feather, 0, 1)
+    alpha = np.minimum(ramp_y[:, None], ramp_x[None, :])
+    return Image.fromarray(np.round(alpha * 255).astype(np.uint8), "L")
+
+
 def segment_customer_subject(image: Image.Image) -> tuple[Image.Image, tuple[int, int, int, int], float]:
     global _SUBJECT_SEGMENTER
     source = ImageOps.exif_transpose(image).convert("RGBA")
@@ -248,6 +283,124 @@ def segment_customer_subject(image: Image.Image) -> tuple[Image.Image, tuple[int
     bounds = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
     mask = Image.fromarray((kept * 255).astype(np.uint8), "L")
     return mask, bounds, coverage
+
+
+@lru_cache(maxsize=4)
+def _cached_artwork_subject_mask(path: str, modified_ns: int, file_size: int) -> bytes:
+    """Avoid re-running the local segmenter for each of the eight scene renders."""
+    del modified_ns, file_size
+    with Image.open(path) as source:
+        mask, _, _ = segment_customer_subject(source)
+    return mask.tobytes()
+
+
+def _artwork_subject_mask(source: Image.Image, artwork: Artwork) -> Image.Image | None:
+    path = Path(artwork.image_path)
+    try:
+        if not path.is_file():
+            raise OSError("Artwork image is not saved to a regular file.")
+        stat = path.stat()
+        return Image.frombytes(
+            "L",
+            source.size,
+            _cached_artwork_subject_mask(str(path.resolve()), stat.st_mtime_ns, stat.st_size),
+        )
+    except (OSError, ValueError):
+        try:
+            return segment_customer_subject(source)[0]
+        except Exception:
+            return None
+
+
+@lru_cache(maxsize=4)
+def _cached_artwork_background(path: str, modified_ns: int, file_size: int) -> bytes:
+    stat = Path(path).stat()
+    if stat.st_mtime_ns != modified_ns or stat.st_size != file_size:
+        raise OSError("Artwork changed while building a cached background.")
+    with Image.open(path) as opened:
+        source = ImageOps.exif_transpose(opened).convert("RGBA")
+    mask_data = _cached_artwork_subject_mask(path, modified_ns, file_size)
+    mask = Image.frombytes("L", source.size, mask_data) if mask_data else None
+    background = _make_background_plate(source, mask)
+    buffer = io.BytesIO()
+    background.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def _artwork_background(source: Image.Image, artwork: Artwork, subject_mask: Image.Image | None) -> Image.Image:
+    if subject_mask is None:
+        return _make_background_plate(source, None)
+    path = Path(artwork.image_path)
+    try:
+        if not path.is_file():
+            raise OSError("Artwork image is not saved to a regular file.")
+        stat = path.stat()
+        result = _cached_artwork_background(
+            str(path.resolve()), stat.st_mtime_ns, stat.st_size
+        )
+        with Image.open(io.BytesIO(result)) as cached:
+            return cached.convert("RGBA")
+    except (OSError, ValueError):
+        return _make_background_plate(source, subject_mask)
+
+
+def _make_background_plate(
+    source: Image.Image,
+    subject_mask: Image.Image | None,
+) -> Image.Image:
+    """Return a source-sized background plate with recognized subjects removed."""
+    source = ImageOps.exif_transpose(source).convert("RGBA")
+    alpha_min, alpha_max = source.getchannel("A").getextrema()
+    if alpha_min < 250:
+        # Transparent artwork has no scenery to extend. Keep its empty areas transparent.
+        return Image.new("RGBA", source.size, (0, 0, 0, 0))
+    if subject_mask is None:
+        # Segmentation unavailable. Use a low-frequency gradient instead of reflecting
+        # the original image, which could duplicate a person, vehicle, or animal.
+        return _fallback_background_plate(source)
+    else:
+        if subject_mask.size != source.size:
+            subject_mask = subject_mask.resize(source.size, Image.Resampling.BILINEAR)
+        subject = np.asarray(subject_mask.convert("L")) >= 64
+        if not np.any(subject):
+            return _fallback_background_plate(source)
+        dilation = max(11, round(min(source.size) * 0.004))
+        if dilation % 2 == 0:
+            dilation += 1
+        cleanup = cv2.dilate(subject.astype(np.uint8), np.ones((dilation, dilation), dtype=np.uint8))
+        try:
+            pixels = np.asarray(source.convert("RGB"))
+            clean = cv2.inpaint(pixels, cleanup, 15, cv2.INPAINT_TELEA)
+            return Image.fromarray(clean, "RGB").convert("RGBA")
+        except cv2.error:
+            return _fallback_background_plate(source)
+
+
+def _extend_background_only(background: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """Extend only the cleaned background, then soften its outer seams."""
+    extended = mirror_extend_to_canvas(background, size)
+    left = (size[0] - background.width) // 2
+    top = (size[1] - background.height) // 2
+    xs = np.arange(size[0], dtype=np.float32)
+    ys = np.arange(size[1], dtype=np.float32)
+    right = left + background.width - 1
+    bottom = top + background.height - 1
+    distance_x = np.maximum(np.maximum(left - xs, xs - right), 0)
+    distance_y = np.maximum(np.maximum(top - ys, ys - bottom), 0)
+    pixels = np.asarray(extended).copy()
+    if pixels[:, :, 3].max() == 0:
+        return extended
+    softened = cv2.GaussianBlur(pixels[:, :, :3], (0, 0), 12)
+    for y_start in range(0, size[1], 128):
+        y_end = min(y_start + 128, size[1])
+        distance = np.maximum(distance_y[y_start:y_end, None], distance_x[None, :])
+        blend = (0.8 * np.clip(distance / 72.0, 0, 1))[:, :, None]
+        original_block = pixels[y_start:y_end, :, :3].astype(np.float32)
+        smooth_block = softened[y_start:y_end].astype(np.float32)
+        pixels[y_start:y_end, :, :3] = np.round(
+            original_block * (1.0 - blend) + smooth_block * blend
+        ).astype(np.uint8)
+    return Image.fromarray(pixels, "RGBA")
 
 
 def compose_customer_subject(
@@ -440,27 +593,58 @@ def ensure_scenes() -> list[Path]:
 
 
 def fit_print_canvas(source: Image.Image, artwork: Artwork) -> Image.Image:
-    canvas = Image.new("RGBA", (PRINT_WIDTH, PRINT_HEIGHT), (0, 0, 0, 0))
+    canvas_size = (PRINT_WIDTH, PRINT_HEIGHT)
     if not artwork.visible:
-        return canvas
+        return Image.new("RGBA", canvas_size, (0, 0, 0, 0))
     source = ImageOps.exif_transpose(source).convert("RGBA")
+    subject_mask = _artwork_subject_mask(source, artwork)
     effective_scale = artwork.scale / 100 * ARTWORK_AUTOFIT_SCALE
     width = max(1, round(PRINT_WIDTH * effective_scale))
     height = max(1, round(PRINT_HEIGHT * effective_scale))
+    background_art = _artwork_background(source, artwork, subject_mask)
+    background_layer = fit_without_cropping(background_art, (width, height))
+    # Scale the cleaned background with the source artwork, then extend only that
+    # background beyond the protected 80% image region.
+    canvas = _extend_background_only(background_layer, canvas_size)
     if artwork.placement == "满版":
-        fitted = fit_without_cropping(source, (width, height))
+        fitted = ImageOps.contain(source, (width, height), method=Image.Resampling.LANCZOS)
     else:
         fitted = source.copy()
         fitted.thumbnail((width, height), Image.Resampling.LANCZOS)
-    fitted = fitted.rotate(-artwork.rotation, resample=Image.Resampling.BICUBIC, expand=True)
-    alpha = fitted.getchannel("A").point(lambda value: round(value * artwork.opacity / 100))
-    fitted.putalpha(alpha)
-    return mirror_extend_to_canvas(
-        fitted,
-        (PRINT_WIDTH, PRINT_HEIGHT),
-        artwork.x_offset,
-        artwork.y_offset,
-    )
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    layer_x = (width - fitted.width) // 2
+    layer_y = (height - fitted.height) // 2
+    layer.alpha_composite(fitted, (layer_x, layer_y))
+
+    alpha = _edge_feather((width, height))
+    if subject_mask is not None:
+        if artwork.placement == "满版":
+            fitted_subject = ImageOps.contain(subject_mask, (width, height), method=Image.Resampling.NEAREST)
+        else:
+            fitted_subject = subject_mask.copy()
+            fitted_subject.thumbnail((width, height), Image.Resampling.NEAREST)
+        subject_canvas = Image.new("L", (width, height), 0)
+        subject_canvas.paste(fitted_subject, (layer_x, layer_y))
+        alpha = Image.fromarray(
+            np.maximum(np.asarray(alpha), np.asarray(subject_canvas)),
+            "L",
+        )
+    layer.putalpha(ImageChops.multiply(layer.getchannel("A"), alpha))
+
+    if artwork.rotation:
+        layer = layer.rotate(-artwork.rotation, resample=Image.Resampling.BICUBIC, expand=True)
+    left = (PRINT_WIDTH - layer.width) // 2 + artwork.x_offset
+    top = (PRINT_HEIGHT - layer.height) // 2 + artwork.y_offset
+    crop_left = max(0, -left)
+    crop_top = max(0, -top)
+    crop_right = min(layer.width, PRINT_WIDTH - left)
+    crop_bottom = min(layer.height, PRINT_HEIGHT - top)
+    if crop_right > crop_left and crop_bottom > crop_top:
+        visible_layer = layer.crop((crop_left, crop_top, crop_right, crop_bottom))
+        canvas.alpha_composite(visible_layer, (max(0, left), max(0, top)))
+    if artwork.opacity < 100:
+        canvas.putalpha(canvas.getchannel("A").point(lambda value: round(value * artwork.opacity / 100)))
+    return canvas
 
 
 def load_calibrations() -> list[dict[str, Any]]:

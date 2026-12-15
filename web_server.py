@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict
 from datetime import datetime
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -691,14 +691,70 @@ def _render_artwork_scene_unlocked(artwork: Artwork, index: int) -> Path:
         raise ValueError("PSD 场景或透视标定未完整配置，无法生成成品预览。")
     if index < 1 or index > 8:
         raise ValueError("场景编号必须为 1 到 8。")
-    with Image.open(artwork.image_path) as source:
-        mockup_art = fit_mockup_canvas(fit_print_canvas(source, artwork))
+    mockup_art = fit_mockup_canvas(_cached_print_canvas(artwork))
     result = render_scene(scenes[index - 1], mockup_art, calibrations[index - 1])
     preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
     preview_dir.mkdir(parents=True, exist_ok=True)
     output_path = preview_dir / f"scene_{index:02d}.png"
     result.save(output_path, format="PNG")
     return output_path
+
+
+@lru_cache(maxsize=4)
+def _cached_print_canvas_bytes(
+    image_path: str,
+    modified_ns: int,
+    file_size: int,
+    artwork_id: str,
+    scale: int,
+    rotation: int,
+    opacity: int,
+    x_offset: int,
+    y_offset: int,
+    visible: bool,
+    placement: str,
+    renderer_version: str,
+) -> bytes:
+    del modified_ns, file_size, renderer_version
+    source_path = Path(image_path)
+    with Image.open(source_path) as source:
+        data = load_json(source_path.parent / "artwork.json", {})
+        data.update({
+            "artwork_id": artwork_id,
+            "image_path": image_path,
+            "scale": scale,
+            "rotation": rotation,
+            "opacity": opacity,
+            "x_offset": x_offset,
+            "y_offset": y_offset,
+            "visible": visible,
+            "placement": placement,
+        })
+        canvas = fit_print_canvas(source, Artwork(**data))
+    output = io.BytesIO()
+    canvas.save(output, format="PNG", compress_level=1)
+    return output.getvalue()
+
+
+def _cached_print_canvas(artwork: Artwork) -> Image.Image:
+    image_path = Path(artwork.image_path)
+    stat = image_path.stat()
+    payload = _cached_print_canvas_bytes(
+        str(image_path.resolve()),
+        stat.st_mtime_ns,
+        stat.st_size,
+        artwork.artwork_id,
+        artwork.scale,
+        artwork.rotation,
+        artwork.opacity,
+        artwork.x_offset,
+        artwork.y_offset,
+        artwork.visible,
+        artwork.placement,
+        RENDERER_VERSION,
+    )
+    with Image.open(io.BytesIO(payload)) as result:
+        return result.convert("RGBA")
 
 
 def _render_missing_previews(artwork: Artwork) -> list[Path]:
