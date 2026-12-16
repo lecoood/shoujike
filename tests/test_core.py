@@ -227,12 +227,17 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertGreater(np.count_nonzero(yellow[:, -400:-160]), 0, "original yellow subject was not preserved")
 
     def test_segmentation_fallback_uses_low_detail_fill_without_repeated_subjects(self):
-        source = Image.new("RGBA", (240, 480), (30, 90, 150, 255))
-        ImageDraw.Draw(source).rectangle((0, 190, 36, 280), fill=(255, 0, 0, 255))
+        source = Image.new("RGB", (240, 480), (30, 90, 150))
+        ImageDraw.Draw(source).rectangle((0, 190, 36, 280), fill=(255, 0, 0))
         artwork = app.Artwork("id", "title", "prompt", "profile", "model", "template", "style", [], "满版", "now", "")
 
-        with patch("workbench_core._artwork_subject_mask", return_value=None):
-            output = app.fit_print_canvas(source, artwork)
+        with tempfile.TemporaryDirectory() as directory:
+            image_path = Path(directory) / "artwork.png"
+            source.save(image_path)
+            artwork.image_path = str(image_path)
+            with patch("workbench_core.segment_customer_subject", side_effect=RuntimeError("Numba cache is unavailable")) as segment:
+                output = app.fit_print_canvas(source, artwork)
+            segment.assert_called_once()
 
         pixels = np.asarray(output)
         crisp_red = (pixels[:, :, 0] > 220) & (pixels[:, :, 1] < 40)

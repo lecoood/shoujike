@@ -21,6 +21,19 @@
 
 备案期间可显式设置 `IMPRINT_TEMP_HTTP_ACCOUNTS=1`，启用 `http://81.70.213.82:8088` 的独立账号登录。邀请链接使用同一个地址。HTTP 传输未加密，请使用工作台专用密码，优先分配服务端共享模型。切换域名前，配置 HTTPS 反向代理，备份账号数据库，停止工作台服务并运行 `python web_server.py --revoke-login-links` 撤销已有会话和未使用的链接。移除临时开关并设置 `IMPRINT_PUBLIC_URL=https://ywgzt.com` 后启动服务，将旧 IP 入口配置为跳转至域名。账号和期限继续使用原数据库。
 
+## Linux 服务的主体分割缓存
+
+通过 systemd 启动网页版时，若 `ProtectHome=read-only`，请在 `imprint-workbench.service` 的覆盖配置里为 Numba 指定可写缓存目录。
+
+```ini
+[Service]
+CacheDirectory=imprint-workbench
+CacheDirectoryMode=0700
+Environment=NUMBA_CACHE_DIR=/var/cache/imprint-workbench/numba
+```
+
+用 `sudo systemctl edit imprint-workbench.service` 保存后，重启服务。部署时用服务账号预先下载一次 U²-Net 模型，服务启动后可从该账号的模型目录读取现有文件。
+
 ## 模型接口
 
 模型配置按接口类型选择适配器。TokenHub Hy Image 3.5、WAND Vega、Kling Image v3 Omni、Seedream v5 Pro 使用各自的 TokenHub 图像接口。通用 OpenAI 兼容图片服务使用 `/v1/images/generations`。连接测试访问模型目录，不生成图片，也不证明图像生成接口可用。

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import io
+import logging
 import re
 import threading
 from dataclasses import dataclass
@@ -298,18 +299,16 @@ def _artwork_subject_mask(source: Image.Image, artwork: Artwork) -> Image.Image 
     path = Path(artwork.image_path)
     try:
         if not path.is_file():
-            raise OSError("Artwork image is not saved to a regular file.")
+            return segment_customer_subject(source)[0]
         stat = path.stat()
         return Image.frombytes(
             "L",
             source.size,
             _cached_artwork_subject_mask(str(path.resolve()), stat.st_mtime_ns, stat.st_size),
         )
-    except (OSError, ValueError):
-        try:
-            return segment_customer_subject(source)[0]
-        except Exception:
-            return None
+    except Exception:
+        logging.getLogger(__name__).debug("Artwork segmentation failed; using low-detail background fill.", exc_info=True)
+        return None
 
 
 @lru_cache(maxsize=4)
@@ -340,7 +339,7 @@ def _artwork_background(source: Image.Image, artwork: Artwork, subject_mask: Ima
         )
         with Image.open(io.BytesIO(result)) as cached:
             return cached.convert("RGBA")
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return _make_background_plate(source, subject_mask)
 
 
