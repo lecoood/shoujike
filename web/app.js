@@ -28,7 +28,8 @@ const unsupportedDirectModelMessage = "此模型暂不支持接近 1:2 的直接
 const unsupportedReferenceModelMessage = "参考图生图需要 Seedream v5 Pro。";
 const referenceImageMaximumBytes = 20 * 1024 * 1024;
 const printAreaGuidance = $("print-area-guidance").textContent;
-const manualPrintAreaGuidance = "打开「显示打印区与参考线」，对照紫色打印区和摄像头位置人工核对主体。黄色线标出内侧余量，边界按厂家参考图估算。";
+const manualPrintAreaGuidance = "打开「显示打印区与参考线」，对照紫色打印区内的两条横向参考线检查主体。上方 40% 留作背景，主体底边靠近距底部 10% 的参考线。打印区和黄色内侧边界按厂家参考图估算。";
+const templateOverlayUrl = "/api/template/overlay.png?v=20261216.7";
 const transformFields = ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"];
 const providerCapacityMessage = "服务商并发名额暂满，系统会自动等待并重试。";
 
@@ -694,7 +695,7 @@ function openPrintArtwork() {
   $("scene-large").src = printArtworkUrl(artwork);
   const overlay = $("scene-large-overlay");
   overlay.classList.toggle("hidden", blocked || !$("show-template").checked);
-  if (!overlay.classList.contains("hidden")) overlay.src = "/api/template/overlay.png";
+  if (!overlay.classList.contains("hidden")) overlay.src = templateOverlayUrl;
   $("scene-caption").textContent = blocked ? "模型返回的原图" :
     `印刷画布预览 · ${state.template?.width_px ?? 1618} × ${state.template?.height_px ?? 3289} px · ${state.template?.dpi ?? 500} DPI`;
   $("rerender-scene").classList.add("hidden");
@@ -1329,13 +1330,13 @@ function showTemplateOverlay() {
   const show = $("show-template").checked && Boolean(state.selectedArtwork) && !compositionBlocksDelivery(state.selectedArtwork);
   $("print-overlay").classList.toggle("hidden", !show);
   if (show) {
-    const url = state.template?.overlay_display_url || "/api/template/overlay.png";
+    const url = state.template?.overlay_display_url || templateOverlayUrl;
     if ($("print-overlay").getAttribute("src") !== url) $("print-overlay").src = url;
   }
   if ($("scene-dialog").open && state.openSceneIndex === 0) {
     const zoomOverlay = $("scene-large-overlay");
     zoomOverlay.classList.toggle("hidden", !show);
-    if (show) zoomOverlay.src = "/api/template/overlay.png";
+    if (show) zoomOverlay.src = templateOverlayUrl;
   }
 }
 

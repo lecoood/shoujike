@@ -38,7 +38,9 @@ RENDERER_VERSION = "background-only-extend-2"
 MOCKUP_WIDTH = 1575
 MOCKUP_HEIGHT = 3150
 DIRECT_ASPECT_TOLERANCE = 0.02
-DIRECT_CAMERA_FRACTION = 0.35
+DIRECT_CAMERA_FRACTION = 0.40
+DIRECT_BOTTOM_MARGIN = 0.10
+DIRECT_SUBJECT_BOTTOM = 1 - DIRECT_BOTTOM_MARGIN
 TEMPLATE_REFERENCE = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
 PRINTABLE_AREA_MASK = APP_ROOT / "assets" / "templates" / "printable_area_1132x2264.png"
 SUBJECT_SAFE_AREA_MASK = APP_ROOT / "assets" / "templates" / "subject_safe_area_1132x2264.png"
@@ -54,11 +56,14 @@ CAMERA_SAFE_COMPOSITION_GUIDANCE = (
 DIRECT_COMPOSITION_GUIDANCE = (
     f"按 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、比例 1:2 构图。"
     "主体和必留元素算作一组，整体宽度不得超过画布的 60%，高度不得超过画布的 31%。"
-    "主体及所有关联物体的完整轮廓必须落在横向 20%–80%、纵向 42%–73% 的范围内，"
+    f"从画布顶边量起，主体及所有关联物体的完整轮廓必须落在横向 20%–80%、"
+    f"纵向 {DIRECT_CAMERA_FRACTION:.0%}–{DIRECT_SUBJECT_BOTTOM:.0%} 的范围内，"
     "并位于紫色打印区域内，留出黄色安全线余量。"
+    f"以距底部 {DIRECT_BOTTOM_MARGIN:.0%} 的位置为主体底边，整组从 {DIRECT_SUBJECT_BOTTOM:.0%} 参考线向上构图。"
     "赛车的车头、车尾、全部车轮、必留标志和文字都算入这一组。空间不足时画小整组。"
     f"顶部 {DIRECT_CAMERA_FRACTION:.0%} 仅放背景、纹理和非关键装饰。"
     "背景自然连续铺满四边。只画平面印花，不画参考线、遮罩颜色、手机壳或镜头。"
+    "上述限制优先于大特写、主体靠上、标志放顶部或其他会导致越界的描述。"
 )
 SCENE_NAMES = [
     "正面酒红手持", "花瓶侧握", "黑壳斜握", "象牙白平铺",
@@ -154,17 +159,13 @@ def build_image_prompt(
 ) -> str:
     if direct:
         instructions = (
-            "输出一张铺满四角的竖版平面印花原稿，只画参考图中的图案和连续背景。",
             "保留参考图可见的主体、配色、风格、纹理与细节，按补充要求调整。"
-            "实拍参考图只还原印在产品表面的图案，校正成正视平面，以周围纹理补画被遮挡的区域。",
-            f"以 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、1:2 画幅构图。"
-            "完整主体与必留标志、文字的整体宽度最多 60%、高度最多 31%，置于横向 20%–80%、纵向 42%–73% 内。"
-            f"顶部 {DIRECT_CAMERA_FRACTION:.0%} 仅画连续背景。百分比只用来安排位置，整幅成图不出现框线、标记、产品外形或展示场景。",
+            "保持主体姿态，原主体靠上时整组下移。实拍参考图只还原印在产品表面的图案，校正成正视平面，以周围纹理补画被遮挡的区域。",
+            DIRECT_COMPOSITION_GUIDANCE,
         ) if reference else (
             "产品模板：UV Apple iPhone 17 Pro Max 天眼阶梯",
             f"绘画方式：{style}。构图：{placement}。{AUTO_PALETTE_GUIDANCE}",
             DIRECT_COMPOSITION_GUIDANCE,
-            "上述尺寸与位置限制优先于大特写、标志放顶部或其他会导致越界的描述。",
         )
         custom_prompt = prompt.strip()
         enriched = "\n".join((custom_prompt, *instructions) if custom_prompt or not reference else instructions)
@@ -608,7 +609,7 @@ def resolve_direct_artwork_review(artwork: Artwork) -> dict[str, Any]:
         return {"status": "incompatible", "message": "原图无法读取，请重新生成。"}
 
 
-def build_template_overlay() -> Image.Image:
+def build_template_overlay(*, direct: bool = False) -> Image.Image:
     if not TEMPLATE_REFERENCE.is_file():
         raise FileNotFoundError(f"厂家参考线文件不存在：{TEMPLATE_REFERENCE.name}")
     if not PRINTABLE_AREA_MASK.is_file() or not SUBJECT_SAFE_AREA_MASK.is_file():
@@ -639,15 +640,19 @@ def build_template_overlay() -> Image.Image:
         if len(points) > 2:
             draw.line(points + [points[0]], fill=(255, 190, 0, 230), width=3)
 
-    camera_safe_line = round(PRINT_HEIGHT * 0.35)
     dash_width = 34
     gap_width = 20
-    for x in range(0, PRINT_WIDTH, dash_width + gap_width):
-        draw.line(
-            (x, camera_safe_line, min(x + dash_width, PRINT_WIDTH - 1), camera_safe_line),
-            fill=(255, 190, 0, 230),
-            width=3,
-        )
+    for fraction in (DIRECT_CAMERA_FRACTION, DIRECT_SUBJECT_BOTTOM) if direct else (0.35,):
+        y = round(PRINT_HEIGHT * fraction)
+        if direct:
+            bounds = print_mask.crop((0, y, PRINT_WIDTH, y + 1)).getbbox()
+            if bounds is None:
+                continue
+            left, _, right, _ = bounds
+        else:
+            left, right = 0, PRINT_WIDTH
+        for x in range(left, right, dash_width + gap_width):
+            draw.line((x, y, min(x + dash_width, right - 1), y), fill=(255, 190, 0, 230), width=3)
     return overlay
 
 

@@ -21,6 +21,11 @@ import web_server
 from model_providers import ProviderConcurrencyLimit
 
 
+DIRECT_SUBJECT_REQUIREMENTS = (
+    "1132 × 2264 px", "顶部 40%", "底部 10%", "横向 20%–80%", "纵向 40%–90%", "60%", "31%",
+)
+
+
 class BrowserWorkbenchApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -142,6 +147,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertIn("下载前询问每个文件的保存位置", page.text)
         self.assertIn("无法读取或更改 Chrome 的下载目录", page.text)
         self.assertIn("用原图直接合成", page.text)
+        self.assertIn("顶部 40%", page.text)
+        self.assertIn("底部 10%", page.text)
         template = self.request("GET", "/api/templates").json()
         self.assertEqual((template["width_px"], template["height_px"], template["dpi"]), (1618, 3289, 500))
         self.assertEqual(template["composition_canvas"], {"width_px": 1132, "height_px": 2264, "aspect_ratio": "1:2"})
@@ -150,6 +157,12 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         with Image.open(io.BytesIO(self.request("GET", "/api/template/overlay.png").content)) as overlay:
             self.assertEqual(overlay.size, (1618, 3289))
             self.assertEqual(overlay.mode, "RGBA")
+            guide_color = (255, 190, 0, 230)
+            for fraction in (0.40, 0.90):
+                y = round(overlay.height * fraction)
+                guide_row = overlay.crop((0, y, overlay.width, y + 1))
+                colors = {color: count for count, color in guide_row.getcolors(maxcolors=overlay.width)}
+                self.assertGreater(colors.get(guide_color, 0), overlay.width // 3)
         self.assertEqual(len(template["scenes"]), 8)
         default_thumb = self.request("GET", template["scenes"][0]["thumbnail_url"])
         self.assertEqual(default_thumb.status_code, 200)
@@ -457,10 +470,10 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         prompt = response.json()["prompt"]
         self.assertIn(fields["prompt"], prompt)
-        self.assertIn("1132 × 2264 px", prompt)
+        for requirement in DIRECT_SUBJECT_REQUIREMENTS:
+            self.assertIn(requirement, prompt)
         self.assertIn("紫色", prompt)
         self.assertIn("黄色", prompt)
-        self.assertIn("35%", prompt)
         self.assertIn("自动配色", prompt)
         self.assertLessEqual(len(prompt), 600)
 
@@ -772,7 +785,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         segment.assert_not_called()
         sent_prompt = generate.call_args.args[4]
         self.assertEqual(sent_prompt, prompt_preview.json()["prompt"])
-        for requirement in ("60%", "31%", "20%–80%", "42%–73%", "车头", "车尾", "车轮", "标志", "文字"):
+        for requirement in (*DIRECT_SUBJECT_REQUIREMENTS, "车头", "车尾", "车轮", "标志", "文字"):
             self.assertIn(requirement, sent_prompt.partition("\n")[2])
         self.assertEqual(generate.call_args.kwargs["output_size"], "1504x3008")
         artwork_id = job["artwork_id"]
@@ -939,7 +952,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(preview.status_code, 200, preview.text)
         prompt = preview.json()["prompt"]
         self.assertIn("参考图", prompt)
-        self.assertIn("35%", prompt)
+        for requirement in DIRECT_SUBJECT_REQUIREMENTS:
+            self.assertIn(requirement, prompt)
         self.assertLessEqual(len(prompt), 600)
 
         # TIFF also exercises the shared server-side decoder and PNG normalization.
@@ -1044,6 +1058,11 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         active_renders = 0
         submissions = {}
         fields = {"profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}
+        preview = self.request("POST", "/api/prompt-preview", json={**fields, "reference": True})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        prompt = preview.json()["prompt"]
+        for requirement in DIRECT_SUBJECT_REQUIREMENTS:
+            self.assertIn(requirement, prompt)
 
         def mocked_image(*_args, output_size, reference_image):
             self.assertEqual(output_size, "1504x3008")
@@ -1112,6 +1131,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 jobs = {job_id: self.wait_for_generation(job_id) for job_id in submissions}
 
             self.assertEqual(generate.call_count, 6)
+            self.assertTrue(all(call.args[4] == prompt for call in generate.call_args_list))
             artwork_ids = set()
             for job_id, job in jobs.items():
                 submission_id, name, color = submissions[job_id]

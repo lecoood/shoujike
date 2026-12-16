@@ -103,6 +103,7 @@ PREVIEW_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="imprint
 THUMBNAIL_EDGE = 384
 PRINT_DISPLAY_EDGE = 960
 DISPLAY_VERSION = "webp1"
+OVERLAY_VERSION = "bottom-up-1"
 REVALIDATE_IMAGE = "private, no-cache, must-revalidate"
 PRINT_PREVIEW_LOCKS: dict[str, threading.Lock] = {}
 PRINT_PREVIEW_LOCKS_GUARD = threading.Lock()
@@ -519,7 +520,7 @@ def _template_overlay() -> Image.Image:
     if TEMPLATE_OVERLAY is not None:
         return TEMPLATE_OVERLAY
     try:
-        TEMPLATE_OVERLAY = build_template_overlay()
+        TEMPLATE_OVERLAY = build_template_overlay(direct=True)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return TEMPLATE_OVERLAY
@@ -664,7 +665,7 @@ def _print_preview_lock(artwork_id: str) -> threading.Lock:
 
 def _ensure_print_preview(artwork: Artwork, version: str, overlay: bool = False) -> Path:
     folder = _artwork_folder(artwork.artwork_id) / "previews"
-    suffix = "_overlay" if overlay else ""
+    suffix = f"_overlay-{OVERLAY_VERSION}" if overlay else ""
     output_path = folder / f"print_{version}{suffix}.png"
     if output_path.is_file():
         return output_path

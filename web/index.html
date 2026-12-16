@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261216.6">
+  <link rel="stylesheet" href="/static/style.css?v=20261216.7">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
-  <script defer src="/static/app.js?v=20261216.6"></script>
+  <script defer src="/static/app.js?v=20261216.7"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -91,7 +91,7 @@
             </div>
             <div class="field"><label for="profile">图像模型</label><select id="profile"><option value="">请选择模型配置</option></select></div>
             <p class="form-message error hidden" id="direct-model-note" role="status"></p>
-            <div class="prompt-note"><span>i</span><span>主体和需保留的标志一起放在紫色打印区内，整体宽度最多 60%，高度最多 31%。顶部 35% 留给背景，背景可铺满四边。按描述自动配色。</span></div>
+            <div class="prompt-note"><span>i</span><span>主体和必留元素一起放进紫色打印区，整体宽度最多 60%，高度最多 31%。顶部 40% 留给背景，主体底边靠近距底部 10% 的位置。背景可铺满四边，配色按描述自动搭配。</span></div>
             <button class="button-primary full-button" id="generate">✦　生成印花图案</button>
             <div class="customer-upload-card">
               <strong>客户来图定制</strong>
@@ -110,11 +110,11 @@
             <div class="canvas-stage" id="canvas-stage">
               <div class="canvas-placeholder" id="canvas-placeholder"><span class="placeholder-art">✧</span><strong>生成或选择一幅作品</strong><span>印花画布预览将在此显示</span></div>
               <img class="print-art hidden" id="print-art" alt="生产画布图案预览，点击放大查看" role="button" tabindex="0" title="点击放大查看" fetchpriority="high" decoding="async">
-              <img class="print-overlay hidden" id="print-overlay" alt="紫色厂家打印区、主体安全范围与摄像头参考线">
+              <img class="print-overlay hidden" id="print-overlay" alt="紫色打印区、黄色安全边界、从顶部量起 40% 和 90% 的构图参考线">
               <span class="canvas-dim dim-top">1618 px</span><span class="canvas-dim dim-side">3289 px</span>
             </div>
             <div class="canvas-caption" id="canvas-caption"><span><i class="dot dot-teal"></i>图案范围</span><span><i class="dot dot-outline"></i>厂家定位参考线</span><span class="muted">构图参考 1132 × 2264 px · 生产 TIFF 1618 × 3289 px / 500 DPI</span></div>
-            <div class="print-area-guidance" id="print-area-guidance" role="status">紫色区域是主体的打印范围，黄色线标出内侧余量。边界按厂家参考图估算。</div>
+            <div class="print-area-guidance" id="print-area-guidance" role="status">在紫色打印区内对照两条横向参考线检查主体。上方 40% 留作背景，主体底边靠近距底部 10% 的参考线。打印区和黄色内侧边界按厂家参考图估算。</div>
             <div class="scene-section-heading" id="scene-heading"><div><h3>成品场景预览</h3><span>原始 PSD 合成 · 点击图片放大</span></div><button class="button-secondary small-button" id="render-all" disabled>重新渲染 8 张</button></div>
             <div class="scene-grid" id="scene-grid"></div>
           </section>

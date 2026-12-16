@@ -41,7 +41,10 @@ class PrintWorkflowTests(unittest.TestCase):
         text = "圣诞老人、完整驯鹿、雪橇和礼物，背景是冬夜街景"
         prompt = app.build_image_prompt(text, "平面插画", "满版", "seedream-image-v5.0-pro", direct=True)
         self.assertTrue(prompt.startswith(text + "\n"))
-        for requirement in ("1132 × 2264 px", "比例 1:2", "顶部 35%", "所有关联物体的完整轮廓", "紫色打印区域内", "黄色安全线", "背景自然连续铺满四边"):
+        for requirement in (
+            "1132 × 2264 px", "比例 1:2", "顶部 40%", "底部 10%",
+            "所有关联物体的完整轮廓", "紫色打印区域内", "黄色安全线", "背景自然连续铺满四边",
+        ):
             self.assertIn(requirement, prompt)
         self.assertLessEqual(len(prompt), 600)
 
@@ -52,21 +55,25 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertEqual(description, text)
         self.assertRegex(instructions, r"宽(?:度)?(?:不得超过|不超过|≤)\s*(?:画布的?\s*)?60%")
         self.assertRegex(instructions, r"高(?:度)?(?:不得超过|不超过|≤)\s*(?:画布的?\s*)?31%")
-        self.assertRegex(instructions, r"(?:必须|须)落在横向\s*20%[–-]80%、纵向\s*42%[–-]73%")
+        self.assertRegex(instructions, r"(?:必须|须)落在横向\s*20%[–-]80%、纵向\s*40%[–-]90%")
         self.assertRegex(instructions, r"车头[^。]*车尾[^。]*车轮[^。]*标志[^。]*文字[^。]*(?:一组|同一范围)")
         self.assertRegex(instructions, r"优先于[^。]*特写[^。]*标志[^。]*(?:顶部|上方)")
 
     def test_direct_seedream_prompt_accepts_exact_limit_without_truncating_description(self):
-        def build(description):
-            return app.build_image_prompt(description, "写实摄影", "满版", "seedream-image-v5.0-pro", direct=True)
+        for reference in (False, True):
+            with self.subTest(reference=reference):
+                def build(description):
+                    return app.build_image_prompt(
+                        description, "写实摄影", "满版", "seedream-image-v5.0-pro", direct=True, reference=reference,
+                    )
 
-        available = 600 - len(build(""))
-        description = "车" * available
-        prompt = build(description)
-        self.assertEqual(len(prompt), 600)
-        self.assertTrue(prompt.startswith(description + "\n"))
-        with self.assertRaisesRegex(ValueError, "600"):
-            build(description + "车")
+                available = 600 - len(build("车")) + 1
+                description = "车" * available
+                prompt = build(description)
+                self.assertEqual(len(prompt), 600)
+                self.assertTrue(prompt.startswith(description + "\n"))
+                with self.assertRaisesRegex(ValueError, "600"):
+                    build(description + "车")
 
     def test_direct_format_check_leaves_composition_to_manual_review(self):
         image = Image.new("RGB", (160, 320), (36, 62, 90))
