@@ -23,21 +23,17 @@ class PrintWorkflowTests(unittest.TestCase):
         default_prompt = app.build_image_prompt("一只白色猫咪", "平面插画", "满版")
         self.assertIn("1132 × 2264 px", default_prompt)
         self.assertIn("比例 1:2", default_prompt)
-        self.assertIn("主体完整留在黄色安全框内", default_prompt)
-        self.assertIn("避开镜头孔、壳边和圆角", default_prompt)
-        self.assertIn("宽≤画布70%、高≤35%", default_prompt)
-        self.assertIn("中心位于画布高度60%–75%", default_prompt)
-        self.assertIn("避开镜头孔、壳边和圆角", default_prompt)
-        self.assertIn("顶部35%仅放背景、纹理和非关键装饰", default_prompt)
-        self.assertIn("背景铺满边缘，不裁主体", default_prompt)
-        self.assertIn("即使指定大特写或上方构图", default_prompt)
+        self.assertIn("整张可打印区域均可自由构图", default_prompt)
+        self.assertIn("顶部不设固定禁区", default_prompt)
+        self.assertIn("整个黄色圆角矩形摄像头模组避让区", default_prompt)
+        self.assertIn("不得进入摄像头模组黄色外框及其内部区域", default_prompt)
 
         long_prompt = app.build_image_prompt("风" * 150, "平面插画", "满版", "seedream-image-v5.0-pro")
         self.assertLessEqual(len(long_prompt), 600)
 
         explicit_prompt = app.build_image_prompt("主体明确放在画面上方", "平面插画", "局部构图")
         self.assertTrue(explicit_prompt.startswith("主体明确放在画面上方\n"))
-        self.assertIn("即使指定大特写或上方构图", explicit_prompt)
+        self.assertIn("顶部不设固定禁区", explicit_prompt)
 
     def test_direct_prompt_preserves_design_description_and_protects_related_subjects(self):
         text = "圣诞老人、完整驯鹿、雪橇和礼物，背景是冬夜街景"
@@ -228,7 +224,7 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertEqual(composition.getpixel((1075, 1132)), (255, 255, 0, 255))
         self.assertEqual(composition.getpixel((566, 1))[3], 255)
 
-    def test_customer_subject_validation_uses_transparency_and_safe_area_bounds(self):
+    def test_customer_subject_validation_allows_top_art_but_excludes_camera_module(self):
         image = Image.new("RGBA", (100, 200), (0, 0, 0, 0))
         ImageDraw.Draw(image).rectangle((42, 125, 57, 150), fill=(220, 30, 40, 255))
         mask, bounds, coverage = segment_customer_subject(image)
@@ -236,20 +232,36 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertGreater(coverage, 0)
         self.assertEqual(mask.getbbox(), bounds)
 
-        safe_mask = np.zeros((2264, 1132), dtype=np.uint8)
-        safe_mask[1000:2200, 100:1032] = 255
         with tempfile.TemporaryDirectory() as directory:
             safe_path = Path(directory) / "safe.png"
-            Image.fromarray(safe_mask).save(safe_path)
-            passed, details, _ = validate_customer_image(image, safe_path)
-            self.assertTrue(passed, details)
-            self.assertTrue(details["within_size_cap"])
+            camera_path = Path(directory) / "camera.json"
+            Image.fromarray(np.full((2264, 1132), 255, dtype=np.uint8)).save(safe_path)
+            camera_path.write_text(json.dumps({
+                "canvas_size_px": [1132, 2264],
+                "shape": "rounded_rectangle",
+                "bounds_px": [440, 50, 700, 410],
+                "radius_px": 50,
+                "production_ready": True,
+                "measurement_status": "test_fixture",
+            }), encoding="utf-8")
+            with patch("workbench_core.PRINTABLE_AREA_MASK", safe_path), \
+                 patch("workbench_core.CAMERA_EXCLUSION_MASK", camera_path):
+                passed, details, _ = validate_customer_image(image, safe_path)
+                self.assertTrue(passed, details)
+                self.assertTrue(details["within_size_cap"])
 
-            unsafe = Image.new("RGBA", (100, 200), (0, 0, 0, 0))
-            ImageDraw.Draw(unsafe).rectangle((40, 5, 60, 35), fill=(220, 30, 40, 255))
-            passed, details, _ = validate_customer_image(unsafe, safe_path)
-            self.assertFalse(passed)
-            self.assertGreater(details["outside_safe_ratio"], 0.003)
+                # Top artwork outside the camera module is allowed.
+                top_logo = Image.new("RGBA", (100, 200), (0, 0, 0, 0))
+                ImageDraw.Draw(top_logo).rectangle((75, 5, 90, 30), fill=(220, 30, 40, 255))
+                passed, details, _ = validate_customer_image(top_logo, safe_path)
+                self.assertTrue(passed, details)
+
+                # Artwork inside the yellow rounded-rectangle keep-out is rejected.
+                camera_art = Image.new("RGBA", (100, 200), (0, 0, 0, 0))
+                ImageDraw.Draw(camera_art).rectangle((42, 5, 57, 30), fill=(220, 30, 40, 255))
+                passed, details, _ = validate_customer_image(camera_art, safe_path)
+                self.assertFalse(passed)
+                self.assertGreater(details["camera_overlap_pixels"], 0)
 
     def test_template_overlay_shows_estimated_print_and_subject_safe_areas(self):
         overlay = app.build_template_overlay()
