@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261216.4">
+  <link rel="stylesheet" href="/static/style.css?v=20261216.6">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
-  <script defer src="/static/app.js?v=20261216.5"></script>
+  <script defer src="/static/app.js?v=20261216.6"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -109,7 +109,7 @@
             <div class="panel-heading"><div><span class="step">02</span><h2>印刷画布</h2></div><label class="switch-label"><input type="checkbox" id="show-template"><span class="switch"></span>显示打印区与参考线</label></div>
             <div class="canvas-stage" id="canvas-stage">
               <div class="canvas-placeholder" id="canvas-placeholder"><span class="placeholder-art">✧</span><strong>生成或选择一幅作品</strong><span>印花画布预览将在此显示</span></div>
-              <img class="print-art hidden" id="print-art" alt="生产画布图案预览，点击放大查看" role="button" tabindex="0" title="点击放大查看">
+              <img class="print-art hidden" id="print-art" alt="生产画布图案预览，点击放大查看" role="button" tabindex="0" title="点击放大查看" fetchpriority="high" decoding="async">
               <img class="print-overlay hidden" id="print-overlay" alt="紫色厂家打印区、主体安全范围与摄像头参考线">
               <span class="canvas-dim dim-top">1618 px</span><span class="canvas-dim dim-side">3289 px</span>
             </div>

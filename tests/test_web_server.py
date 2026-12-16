@@ -151,6 +151,11 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertEqual(overlay.size, (1618, 3289))
             self.assertEqual(overlay.mode, "RGBA")
         self.assertEqual(len(template["scenes"]), 8)
+        default_thumb = self.request("GET", template["scenes"][0]["thumbnail_url"])
+        self.assertEqual(default_thumb.status_code, 200)
+        self.assertEqual(default_thumb.headers["Content-Type"], "image/webp")
+        with Image.open(io.BytesIO(default_thumb.content)) as image:
+            self.assertEqual(image.size, (384, 384))
         rejected = self.request("GET", "/api/health", headers={"Host": "outside.example"})
         self.assertEqual(rejected.status_code, 403)
 
@@ -781,12 +786,10 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertTrue(all(scene["ready"] for scene in artworks[0]["previews"]))
         self.assertEqual(artworks[0]["preview_renderer_version"], web_server.DIRECT_RENDERER_VERSION)
         self.assertEqual(artworks[0]["expected_preview_renderer_version"], web_server.DIRECT_RENDERER_VERSION)
-        web_server._preview_renderer_version_path(artwork_id, "direct").write_text("old-renderer", encoding="ascii")
         refreshed = self.request("GET", artwork_url)
         self.assertEqual(refreshed.status_code, 200, refreshed.text)
         current = refreshed.json()
-        self.assertEqual(current["preview_renderer_version"], web_server.DIRECT_RENDERER_VERSION)
-        self.assertNotEqual(current["previews"][0]["version"], artworks[0]["previews"][0]["version"])
+        self.assertEqual(current["previews"], artworks[0]["previews"])
         self.assertIn("?v=", current["image_url"])
         self.assertTrue(all("?v=" in scene["url"] for scene in current["previews"]))
         first_print = self.request(
@@ -836,6 +839,76 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                     archive.read(f"CASE_001/CASE_001_scene_{index:02d}.jpg") == expected_jpg.getvalue(),
                     f"Scene {index} export diverged from the preview",
                 )
+
+    def test_cold_metadata_and_single_scene_preview_recovery(self):
+        artwork_id = "partial-scenes"
+        folder = self.save_artwork_fixture(artwork_id)
+        artwork_url = f"/api/artworks/{artwork_id}"
+        rendered = Image.new("RGB", (1000, 1000), (60, 140, 214))
+        with patch.object(web_server, "render_scene", return_value=rendered) as render:
+            metadata = self.request("GET", artwork_url)
+            self.assertEqual(metadata.status_code, 200, metadata.text)
+            pending = metadata.json()["previews"]
+            self.assertFalse(any(scene["ready"] for scene in pending))
+            render.assert_not_called()
+
+            scene = pending[3]
+            paths = [scene["thumbnail_url"], scene["url"]]
+            with ThreadPoolExecutor(max_workers=2) as clients:
+                thumb, full = clients.map(lambda path: self.request("GET", path), paths)
+            self.assertEqual(thumb.status_code, 200, thumb.reason)
+            self.assertEqual(thumb.headers["Content-Type"], "image/webp")
+            self.assertEqual(full.status_code, 200, full.reason)
+            self.assertEqual(full.headers["Content-Type"], "image/png")
+            with Image.open(io.BytesIO(thumb.content)) as image:
+                self.assertEqual(image.size, (384, 384))
+            with Image.open(io.BytesIO(full.content)) as image:
+                self.assertEqual(image.size, (1000, 1000))
+                self.assertEqual(image.tobytes(), rendered.tobytes())
+            render.assert_called_once()
+
+            current = self.request("GET", artwork_url).json()["previews"]
+            self.assertEqual([item["index"] for item in current if item["ready"]], [4])
+            first = self.request("GET", current[0]["thumbnail_url"])
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(render.call_count, 2)
+            scene_file = next(folder.rglob("scene_04.png"))
+            scene_file.unlink()
+            recovered = self.request("GET", current[3]["thumbnail_url"])
+            self.assertEqual(recovered.status_code, 200)
+            self.assertEqual(render.call_count, 3)
+            self.assertEqual([call.args[2]["index"] for call in render.call_args_list], [4, 1, 4])
+
+            repeated = self.request("POST", f"{artwork_url}/previews/4", json={})
+            self.assertEqual(repeated.status_code, 200, repeated.text)
+            self.assertEqual([call.args[2]["index"] for call in render.call_args_list], [4, 1, 4, 4])
+            ready = repeated.json()["previews"]
+            self.assertEqual([item["index"] for item in ready if item["ready"]], [1, 4])
+            self.assertNotEqual(ready[3]["thumbnail_url"], current[3]["thumbnail_url"])
+
+    def test_display_sizes_preserve_the_original_and_transparent_print_canvas(self):
+        artwork_id = "display-sizes"
+        folder = self.save_artwork_fixture(artwork_id)
+        Image.new("RGBA", (800, 1600), "navy").save(folder / "artwork.png")
+        metadata_path = folder / "artwork.json"
+        metadata = web_server.load_json(metadata_path, {})
+        metadata.update(render_mode="legacy", visible=False)
+        web_server.save_json(metadata_path, metadata)
+
+        artwork = self.request("GET", f"/api/artworks/{artwork_id}").json()
+        for key, expected_format, expected_size in (
+            ("image_url", "PNG", (800, 1600)),
+            ("thumbnail_url", "WEBP", (192, 384)),
+            ("print_display_url", "WEBP", (472, 960)),
+        ):
+            with self.subTest(key=key):
+                response = self.request("GET", artwork[key])
+                self.assertEqual(response.status_code, 200)
+                with Image.open(io.BytesIO(response.content)) as image:
+                    self.assertEqual(image.format, expected_format)
+                    self.assertEqual(image.size, expected_size)
+                    if key == "print_display_url":
+                        self.assertEqual(image.getchannel("A").getextrema(), (0, 0))
 
     def test_unsupported_direct_model_is_rejected_before_queuing(self):
         self.save_seedream_profile()
@@ -961,9 +1034,14 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
     def test_six_reference_uploads_generate_at_once_and_keep_their_own_images(self):
         self.save_seedream_profile()
         release = threading.Event()
+        release_rendering = threading.Event()
         all_started = threading.Event()
+        two_rendering = threading.Event()
+        third_rendering = threading.Event()
         received_lock = threading.Lock()
         received = set()
+        rendered = {}
+        active_renders = 0
         submissions = {}
         fields = {"profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}
 
@@ -979,9 +1057,27 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 raise TimeoutError("Reference worker was not released")
             return Image.new("RGB", (64, 128), color)
 
+        def mocked_scene(_path, image, calibration, **_options):
+            nonlocal active_renders
+            color = image.getpixel((0, 0))[:3]
+            with received_lock:
+                rendered.setdefault(color, []).append(calibration["index"])
+                active_renders += 1
+                if active_renders == 2:
+                    two_rendering.set()
+                if active_renders > 2:
+                    third_rendering.set()
+            try:
+                if not release_rendering.wait(15):
+                    raise TimeoutError("Scene renderer was not released")
+                return Image.new("RGB", (48, 48), color)
+            finally:
+                with received_lock:
+                    active_renders -= 1
+
         with (
             patch.object(web_server, "generate_image", side_effect=mocked_image) as generate,
-            patch.object(web_server, "_render_artwork_scene") as render,
+            patch.object(web_server, "render_scene", side_effect=mocked_scene),
         ):
             try:
                 for index in range(6):
@@ -1004,8 +1100,15 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 active = self.request("GET", "/api/generations").json()
                 self.assertEqual({job["job_id"] for job in active}, set(submissions))
                 self.assertTrue(all(job["stage"] == "generating" for job in active), active)
+                release.set()
+                self.assertTrue(two_rendering.wait(5), "Two local renderers should accept work")
+                self.assertFalse(third_rendering.wait(0.4), "Local rendering should run at most two scenes at a time")
+                active = self.request("GET", "/api/generations").json()
+                work = next(job for job in active if job["artwork_id"])
+                self.assertEqual(self.request("GET", f"/api/artworks/{work['artwork_id']}").status_code, 200)
             finally:
                 release.set()
+                release_rendering.set()
                 jobs = {job_id: self.wait_for_generation(job_id) for job_id in submissions}
 
             self.assertEqual(generate.call_count, 6)
@@ -1023,10 +1126,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 self.assertEqual(saved.status_code, 200)
                 with Image.open(io.BytesIO(saved.content)) as source:
                     self.assertEqual(source.getpixel((0, 0)), color)
-                rendered_indexes = [
-                    call.args[1] for call in render.call_args_list if call.args[0].artwork_id == job["artwork_id"]
-                ]
-                self.assertEqual(rendered_indexes, list(range(1, 9)))
+                self.assertEqual(rendered[color], list(range(1, 9)))
+                self.assertTrue(all(scene["ready"] for scene in artwork["previews"]))
             self.assertEqual(len(artwork_ids), 6)
 
     def test_reference_submission_retry_is_account_scoped_and_charges_once(self):
@@ -1270,6 +1371,23 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             private_image = self.request("GET", path, cookies=owner)
             self.assertEqual(private_image.status_code, 200)
             self.assertNotIn("public", private_image.headers.get("Cache-Control", ""))
+            artwork = self.request("GET", f"/api/artworks/{artwork_id}", cookies=owner).json()
+            for image_url in (
+                artwork["thumbnail_url"],
+                artwork["print_display_url"],
+                artwork["previews"][0]["thumbnail_url"],
+                artwork["previews"][0]["url"],
+            ):
+                with self.subTest(image_url=image_url):
+                    first = self.request("GET", image_url, cookies=owner)
+                    self.assertEqual(first.status_code, 200)
+                    self.assertIn("no-cache", first.headers["Cache-Control"])
+                    conditional = {"If-None-Match": first.headers["ETag"]}
+                    cached = self.request("GET", image_url, cookies=owner, headers=conditional)
+                    self.assertEqual(cached.status_code, 304)
+                    self.assertEqual(cached.content, b"")
+                    self.assertEqual(self.request("GET", image_url, cookies=other, headers=conditional).status_code, 404)
+                    self.assertEqual(self.request("GET", image_url, headers=conditional).status_code, 401)
             reuse = self.request("POST", "/api/generations", headers=headers, cookies=other,
                                  json={**fields, "reference_artwork_id": artwork_id})
             self.assertEqual(reuse.status_code, 404, reuse.text)
@@ -1349,8 +1467,10 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                     result = self.request("GET", artwork_url)
                     self.assertEqual(result.status_code, 200, result.text)
                     self.assertEqual(result.json()["composition_check"]["status"], "manual")
-                    self.assertTrue(all(scene["ready"] for scene in result.json()["previews"]))
+                    self.assertFalse(any(scene["ready"] for scene in result.json()["previews"]))
                     self.assertEqual(self.request("GET", f"{artwork_url}/previews/1.png").status_code, 200)
+                    ready = self.request("GET", artwork_url).json()["previews"]
+                    self.assertEqual([scene["index"] for scene in ready if scene["ready"]], [1])
                     self.assertEqual(self.request("GET", f"{artwork_url}/print-preview.png").status_code, 200)
             artwork_url = "/api/artworks/previous-outside"
             exported = self.request("POST", f"{artwork_url}/export", json={"product_id": "MANUAL-REVIEW"})

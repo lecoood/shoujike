@@ -5,6 +5,7 @@ import io
 import logging
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -855,61 +856,168 @@ def fit_mockup_canvas(source: Image.Image, *, direct: bool = False) -> Image.Ima
     return fit_without_cropping(source, size)
 
 
-def render_scene(base_path: Path, art: Image.Image, calibration: dict[str, Any] | None) -> Image.Image:
+@dataclass(frozen=True)
+class _SceneForeground:
+    pixels: np.ndarray
+    region: tuple[slice, slice]
+    opacity: float
+    multiply: bool
+
+
+@dataclass(frozen=True)
+class _SceneAssets:
+    base: np.ndarray
+    mask: np.ndarray
+    illumination: np.ndarray
+    transform: np.ndarray
+    foregrounds: tuple[_SceneForeground, ...]
+
+    @property
+    def nbytes(self) -> int:
+        return (
+            self.base.nbytes + self.mask.nbytes + self.illumination.nbytes + self.transform.nbytes
+            + sum(layer.pixels.nbytes for layer in self.foregrounds)
+        )
+
+
+_SCENE_ASSET_CACHE_LIMIT = 64 * 1024 * 1024
+_SCENE_ASSET_CACHE: OrderedDict[tuple, _SceneAssets] = OrderedDict()
+_SCENE_ASSET_CACHE_LOCK = threading.Lock()
+_scene_asset_cache_bytes = 0
+
+
+def _scene_file_stamp(path: Path, error: str) -> tuple[Path, int, int, int, int, int]:
     try:
-        base = np.asarray(Image.open(base_path).convert("RGB"))
+        stat = path.stat()
     except OSError as exc:
-        raise ValueError(f"无法读取场景底图：{base_path.name}") from exc
+        raise ValueError(error) from exc
+    return path, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
+def _read_scene_image(path: Path, mode: str, error: str) -> Image.Image:
+    try:
+        with Image.open(path) as source:
+            return source.convert(mode)
+    except OSError as exc:
+        raise ValueError(error) from exc
+
+
+def _load_scene_assets(base_path: Path, calibration: dict[str, Any]) -> _SceneAssets:
+    scene_index = calibration.get("index", "?")
+    mask_path = APP_ROOT / calibration["print_mask"]
+    base = np.asarray(_read_scene_image(base_path, "RGB", f"无法读取场景底图：{base_path.name}"))
     height, width = base.shape[:2]
-    if not calibration or len(calibration.get("quad", [])) != 4:
-        raise ValueError("PSD 智能对象透视范围缺失，无法渲染该场景")
-    if art.size != (MOCKUP_WIDTH, MOCKUP_HEIGHT):
-        raise ValueError(f"商品预览图必须先适配到 {MOCKUP_WIDTH} × {MOCKUP_HEIGHT} px")
-    quad = np.asarray(calibration["quad"], dtype=np.float32)
-    source_rgba = np.asarray(art.convert("RGBA"))
-    source_rgb = source_rgba[:, :, :3]
-    source_alpha = source_rgba[:, :, 3]
+    mask = np.asarray(_read_scene_image(mask_path, "L", f"场景 {scene_index:02} 的 PSD 壳面遮罩无法读取"))
+    if mask.shape != (height, width):
+        raise ValueError(f"场景 {scene_index:02} 的 PSD 壳面遮罩尺寸不匹配")
+
     target = np.asarray(
         [[0, 0], [MOCKUP_WIDTH - 1, 0], [MOCKUP_WIDTH - 1, MOCKUP_HEIGHT - 1], [0, MOCKUP_HEIGHT - 1]],
         dtype=np.float32,
     )
+    quad = np.asarray(calibration["quad"], dtype=np.float32)
     transform = cv2.getPerspectiveTransform(target, quad)
-    warped_rgb = cv2.warpPerspective(source_rgb, transform, (width, height), flags=cv2.INTER_CUBIC)
-    warped_alpha = cv2.warpPerspective(source_alpha, transform, (width, height), flags=cv2.INTER_LINEAR)
-    mask_path = calibration.get("print_mask")
-    if not mask_path:
-        raise ValueError(f"场景 {calibration.get('index', '?'):02} 缺少 PSD 壳面遮罩")
-    try:
-        mask = np.asarray(Image.open(APP_ROOT / mask_path).convert("L"))
-    except OSError as exc:
-        raise ValueError(f"场景 {calibration.get('index', '?'):02} 的 PSD 壳面遮罩无法读取") from exc
-    if mask.shape != (height, width):
-        raise ValueError(f"场景 {calibration.get('index', '?'):02} 的 PSD 壳面遮罩尺寸不匹配")
-    warped_alpha = cv2.min(warped_alpha, mask)
     gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
     illumination = cv2.GaussianBlur(gray, (0, 0), 22)
-    sample = illumination[warped_alpha > 8]
-    baseline = float(np.median(sample)) if sample.size else 128.0
-    light_factor = np.clip(illumination.astype(np.float32) / max(1.0, baseline), 0.58, 1.42)
-    warped_rgb = (warped_rgb.astype(np.float32) * light_factor[:, :, None]).clip(0, 255).astype(np.uint8)
-    alpha = warped_alpha.astype(np.float32) / 255.0
-    composed = (warped_rgb.astype(np.float32) * alpha[:, :, None] + base.astype(np.float32) * (1 - alpha[:, :, None])).clip(0, 255).astype(np.uint8)
+    transform.setflags(write=False)
+    illumination.setflags(write=False)
 
-    scene_index = calibration.get("index", "?")
+    foregrounds = []
     for foreground in calibration.get("foreground_layers", []):
-        try:
-            pixels = np.asarray(Image.open(APP_ROOT / foreground["path"]).convert("RGBA"))
-        except OSError as exc:
-            raise ValueError(f"场景 {scene_index:02} 的 PSD 前景图层无法读取：{foreground.get('layer_index')}") from exc
-        if pixels.shape[:2] != (height, width):
+        image = _read_scene_image(
+            APP_ROOT / foreground["path"], "RGBA",
+            f"场景 {scene_index:02} 的 PSD 前景图层无法读取：{foreground.get('layer_index')}",
+        )
+        if image.size != (width, height):
             raise ValueError(f"场景 {scene_index:02} 的 PSD 前景图层尺寸不匹配：{foreground.get('layer_index')}")
+        bounds = image.getchannel("A").getbbox()
+        if bounds is None:
+            continue
+        left, top, right, bottom = bounds
+        foregrounds.append(_SceneForeground(
+            pixels=np.asarray(image.crop(bounds)),
+            region=(slice(top, bottom), slice(left, right)),
+            opacity=float(foreground.get("opacity", 255)) / 255.0,
+            multiply=foreground.get("blend_mode") == "multiply",
+        ))
+    return _SceneAssets(base, mask, illumination, transform, tuple(foregrounds))
+
+
+def _scene_assets(base_path: Path, calibration: dict[str, Any]) -> _SceneAssets:
+    global _scene_asset_cache_bytes
+    scene_index = calibration.get("index", "?")
+    mask_path = calibration.get("print_mask")
+    if not mask_path:
+        raise ValueError(f"场景 {scene_index:02} 缺少 PSD 壳面遮罩")
+    key = (
+        _scene_file_stamp(base_path, f"无法读取场景底图：{base_path.name}"),
+        _scene_file_stamp(APP_ROOT / mask_path, f"场景 {scene_index:02} 的 PSD 壳面遮罩无法读取"),
+        tuple(tuple(point) for point in calibration["quad"]),
+        tuple(
+            (
+                _scene_file_stamp(
+                    APP_ROOT / layer["path"],
+                    f"场景 {scene_index:02} 的 PSD 前景图层无法读取：{layer.get('layer_index')}",
+                ),
+                layer.get("opacity", 255),
+                layer.get("blend_mode"),
+            )
+            for layer in calibration.get("foreground_layers", [])
+        ),
+    )
+    with _SCENE_ASSET_CACHE_LOCK:
+        cached = _SCENE_ASSET_CACHE.get(key)
+        if cached is not None:
+            _SCENE_ASSET_CACHE.move_to_end(key)
+            return cached
+        assets = _load_scene_assets(base_path, calibration)
+        size = assets.nbytes
+        if size <= _SCENE_ASSET_CACHE_LIMIT:
+            while _scene_asset_cache_bytes + size > _SCENE_ASSET_CACHE_LIMIT:
+                _, evicted = _SCENE_ASSET_CACHE.popitem(last=False)
+                _scene_asset_cache_bytes -= evicted.nbytes
+            _SCENE_ASSET_CACHE[key] = assets
+            _scene_asset_cache_bytes += size
+    return assets
+
+
+def render_scene(base_path: Path, art: Image.Image, calibration: dict[str, Any] | None) -> Image.Image:
+    if not calibration or len(calibration.get("quad", [])) != 4:
+        raise ValueError("PSD 智能对象透视范围缺失，无法渲染该场景")
+    if art.size != (MOCKUP_WIDTH, MOCKUP_HEIGHT):
+        raise ValueError(f"商品预览图必须先适配到 {MOCKUP_WIDTH} × {MOCKUP_HEIGHT} px")
+
+    assets = _scene_assets(base_path, calibration)
+    height, width = assets.base.shape[:2]
+    source_rgba = np.asarray(art if art.mode == "RGBA" else art.convert("RGBA"))
+    warped_rgb = cv2.warpPerspective(source_rgba[:, :, :3], assets.transform, (width, height), flags=cv2.INTER_CUBIC)
+    warped_alpha = cv2.warpPerspective(source_rgba[:, :, 3], assets.transform, (width, height), flags=cv2.INTER_LINEAR)
+    warped_alpha = cv2.min(warped_alpha, assets.mask)
+
+    composed = assets.base.copy()
+    left, top, face_width, face_height = cv2.boundingRect(warped_alpha)
+    if face_width and face_height:
+        region = (slice(top, top + face_height), slice(left, left + face_width))
+        illumination = assets.illumination[region]
+        alpha_bytes = warped_alpha[region]
+        sample = illumination[alpha_bytes > 8]
+        baseline = float(np.median(sample)) if sample.size else 128.0
+        light_factor = np.clip(illumination.astype(np.float32) / max(1.0, baseline), 0.58, 1.42)
+        lit_rgb = (warped_rgb[region].astype(np.float32) * light_factor[:, :, None]).clip(0, 255).astype(np.uint8)
+        alpha = alpha_bytes.astype(np.float32)[:, :, None] / 255.0
+        composed[region] = (
+            lit_rgb.astype(np.float32) * alpha + assets.base[region].astype(np.float32) * (1 - alpha)
+        ).clip(0, 255).astype(np.uint8)
+
+    for foreground in assets.foregrounds:
+        pixels = foreground.pixels
         overlay_alpha = pixels[:, :, 3].astype(np.float32) / 255.0
-        overlay_alpha *= float(foreground.get("opacity", 255)) / 255.0
-        base_float = composed.astype(np.float32)
+        overlay_alpha *= foreground.opacity
+        base_float = composed[foreground.region].astype(np.float32)
         overlay_rgb = pixels[:, :, :3].astype(np.float32)
-        if foreground.get("blend_mode") == "multiply":
+        if foreground.multiply:
             overlay_rgb = base_float * overlay_rgb / 255.0
-        composed = (
+        composed[foreground.region] = (
             overlay_rgb * overlay_alpha[:, :, None]
             + base_float * (1.0 - overlay_alpha[:, :, None])
         ).clip(0, 255).astype(np.uint8)

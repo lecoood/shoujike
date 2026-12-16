@@ -99,6 +99,11 @@ GENERATION_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_GENERATION_WORKERS,
     thread_name_prefix="imprint-generation",
 )
+PREVIEW_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="imprint-preview")
+THUMBNAIL_EDGE = 384
+PRINT_DISPLAY_EDGE = 960
+DISPLAY_VERSION = "webp1"
+REVALIDATE_IMAGE = "private, no-cache, must-revalidate"
 PRINT_PREVIEW_LOCKS: dict[str, threading.Lock] = {}
 PRINT_PREVIEW_LOCKS_GUARD = threading.Lock()
 IMAGE_CACHE_CONTROL = "private, max-age=31536000, immutable"
@@ -360,10 +365,11 @@ async def local_only(request: Request, call_next):
             ):
                 raise HTTPException(403, "资料取回期可查看和导出已有作品。")
         response = await call_next(request)
-        response.headers["Cache-Control"] = (
-            "private, no-cache, must-revalidate" if path.startswith("/api/artworks/") and
-            response.headers.get("content-type", "").startswith("image/") else "no-store"
+        image_response = path.startswith(("/api/artworks/", "/api/scenes/", "/api/template/")) and (
+            response.headers.get("content-type", "").startswith("image/")
+            or response.status_code == 304 and "etag" in response.headers
         )
+        response.headers["Cache-Control"] = REVALIDATE_IMAGE if image_response else "no-store"
         return response
     except HTTPException as exc:
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
@@ -598,9 +604,13 @@ def _public_artwork(artwork: Artwork) -> dict[str, Any]:
     image_version = f"{image_stat.st_mtime_ns:x}-{image_stat.st_size:x}"
     cache_suffix = "&account=1" if ACCOUNT.get() else ""
     value["image_url"] = f"/api/artworks/{artwork.artwork_id}/image?v={image_version}{cache_suffix}"
+    value["thumbnail_url"] = f"/api/artworks/{artwork.artwork_id}/thumbnail.webp?v={DISPLAY_VERSION}-{image_version}"
     if artwork.reference_name:
         value["reference_image_url"] = f"/api/artworks/{artwork.artwork_id}/reference.png?v={image_version}{cache_suffix}"
     value["print_preview_version"] = _print_preview_version(artwork)
+    value["print_display_url"] = (
+        f"/api/artworks/{artwork.artwork_id}/print-display.webp?v={DISPLAY_VERSION}-{value['print_preview_version']}"
+    )
     value["preview_renderer_version"] = _read_preview_renderer_version(artwork.artwork_id, artwork.render_mode)
     value["expected_preview_renderer_version"] = _renderer_version(artwork.render_mode)
     value.pop("image_path", None)
@@ -609,15 +619,19 @@ def _public_artwork(artwork: Artwork) -> dict[str, Any]:
     previews = []
     for index in range(1, 9):
         image_path = preview_dir / f"scene_{index:02d}.png"
-        ready = not blocked and image_path.is_file()
+        ready = not blocked and value["preview_renderer_version"] == value["expected_preview_renderer_version"]
         version = ""
         if ready:
-            preview_stat = image_path.stat()
-            version = f"{preview_stat.st_mtime_ns:x}-{preview_stat.st_size:x}"
+            try:
+                version = _scene_file_version(image_path)
+            except FileNotFoundError:
+                ready = False
+        request_version = version or value["print_preview_version"]
         previews.append({
             "index": index,
             "name": SCENE_NAMES[index - 1],
-            "url": f"/api/artworks/{artwork.artwork_id}/previews/{index}.png?v={version}{cache_suffix}",
+            "url": f"/api/artworks/{artwork.artwork_id}/previews/{index}.png?v={request_version}{cache_suffix}",
+            "thumbnail_url": f"/api/artworks/{artwork.artwork_id}/previews/{index}.webp?v={DISPLAY_VERSION}-{request_version}",
             "version": version,
             "ready": ready,
         })
@@ -638,8 +652,9 @@ def _print_preview_version(artwork: Artwork) -> str:
         artwork.x_offset,
         artwork.y_offset,
         artwork.visible,
+        artwork.placement,
     )
-    return hashlib.sha256(repr(signature).encode("ascii")).hexdigest()[:24]
+    return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()[:24]
 
 
 def _print_preview_lock(artwork_id: str) -> threading.Lock:
@@ -681,24 +696,105 @@ def _scene_file_version(path: Path) -> str:
     return f"{file_stat.st_mtime_ns:x}-{file_stat.st_size:x}"
 
 
-def _ensure_artwork_previews_current(artwork: Artwork, force: bool = False) -> list[Path]:
-    with _print_preview_lock(artwork.artwork_id):
-        return _ensure_artwork_previews_unlocked(artwork, force)
+async def _preview_work(function, *args):
+    return await asyncio.get_running_loop().run_in_executor(
+        PREVIEW_EXECUTOR, copy_context().run, function, *args
+    )
+
+
+def _preview_file(request: Request, path: Path, media_type: str, cache_control: str = REVALIDATE_IMAGE):
+    response = FileResponse(
+        path, media_type=media_type, stat_result=path.stat(), headers={"Cache-Control": cache_control}
+    )
+    etag = response.headers["etag"]
+    validators = request.headers.get("if-none-match", "").split(",")
+    if any(value.strip().removeprefix("W/") in {etag, "*"} for value in validators):
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
+    return response
+
+
+def _render_display(folder: Path, name: str, version: str, image: Image.Image, edge: int) -> Path:
+    path = folder / f"{name}_{DISPLAY_VERSION}-{version}.webp"
+    image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+    folder.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".webp.tmp")
+    try:
+        image.save(temporary, format="WEBP", quality=85, method=4)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    for old in folder.glob(f"{name}_*.webp"):
+        if old != path:
+            old.unlink(missing_ok=True)
+    return path
+
+
+def _display_from_source(folder: Path, name: str, source: Path) -> Path:
+    version = _scene_file_version(source)
+    path = folder / f"{name}_{DISPLAY_VERSION}-{version}.webp"
+    if path.is_file():
+        return path
+    with Image.open(source) as image:
+        return _render_display(folder, name, version, image, THUMBNAIL_EDGE)
+
+
+def _artwork_display_path(artwork: Artwork, *, print_display: bool) -> Path:
+    source = Path(artwork.image_path)
+    version = _print_preview_version(artwork) if print_display else _scene_file_version(source)
+    name = "print" if print_display else "artwork"
+    return source.parent / "previews" / "display" / f"{name}_{DISPLAY_VERSION}-{version}.webp"
+
+
+def _ensure_artwork_display(artwork_id: str, print_display: bool) -> Path:
+    with _print_preview_lock(artwork_id):
+        artwork = _load_artwork(artwork_id)
+        if print_display:
+            _require_direct_artwork_format(artwork)
+        path = _artwork_display_path(artwork, print_display=print_display)
+        if path.is_file():
+            return path
+        source = Path(artwork.image_path)
+        if not print_display:
+            return _display_from_source(path.parent, "artwork", source)
+        version = _print_preview_version(artwork)
+        with Image.open(source) as image:
+            canvas = fit_print_canvas(image, artwork)
+        return _render_display(path.parent, "print", version, canvas, PRINT_DISPLAY_EDGE)
+
+
+def _cached_scene_path(artwork: Artwork, index: int, thumbnail: bool) -> Path | None:
+    if _read_preview_renderer_version(artwork.artwork_id, artwork.render_mode) != _renderer_version(artwork.render_mode):
+        return None
+    path = _scene_preview_dir(artwork.artwork_id, artwork.render_mode) / f"scene_{index:02d}.png"
+    try:
+        if thumbnail:
+            version = _scene_file_version(path)
+            path = path.parent / "display" / f"{path.stem}_{DISPLAY_VERSION}-{version}.webp"
+        return path if path.is_file() else None
+    except FileNotFoundError:
+        return None
+
+
+def _prepare_scene_cache_unlocked(artwork: Artwork) -> Path:
+    folder = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
+    if _read_preview_renderer_version(artwork.artwork_id, artwork.render_mode) != _renderer_version(artwork.render_mode):
+        for path in folder.glob("scene_??.png"):
+            path.unlink(missing_ok=True)
+        _write_preview_renderer_version(artwork.artwork_id, artwork.render_mode)
+    return folder
+
+
+def _ensure_scene_unlocked(artwork: Artwork, index: int, *, force: bool = False) -> Path:
+    _require_direct_artwork_format(artwork)
+    folder = _prepare_scene_cache_unlocked(artwork)
+    path = folder / f"scene_{index:02d}.png"
+    if path.is_file() and not force:
+        return path
+    return _render_artwork_scene_unlocked(artwork, index)
 
 
 def _ensure_artwork_previews_unlocked(artwork: Artwork, force: bool = False) -> list[Path]:
-    _require_direct_artwork_format(artwork)
-    preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
-    preview_paths = [preview_dir / f"scene_{index:02d}.png" for index in range(1, 9)]
-    previews_are_current = (
-        _read_preview_renderer_version(artwork.artwork_id, artwork.render_mode) == _renderer_version(artwork.render_mode)
-        and all(path.is_file() for path in preview_paths)
-    )
-    if not force and previews_are_current:
-        return preview_paths
-    rendered = [_render_artwork_scene_unlocked(artwork, index) for index in range(1, 9)]
-    _write_preview_renderer_version(artwork.artwork_id, artwork.render_mode)
-    return rendered
+    return [_ensure_scene_unlocked(artwork, index, force=force) for index in range(1, 9)]
 
 
 def _all_artworks() -> list[Artwork]:
@@ -732,8 +828,14 @@ def _save_artwork(artwork: Artwork) -> None:
 
 
 def _render_artwork_scene(artwork: Artwork, index: int) -> Path:
-    with _print_preview_lock(artwork.artwork_id):
-        return _render_artwork_scene_unlocked(artwork, index)
+    return PREVIEW_EXECUTOR.submit(copy_context().run, _prepare_artwork_scene, artwork.artwork_id, index).result()
+
+
+def _prepare_artwork_scene(artwork_id: str, index: int, force: bool = False, thumbnail: bool = False) -> Path:
+    with _print_preview_lock(artwork_id):
+        artwork = _load_artwork(artwork_id)
+        path = _ensure_scene_unlocked(artwork, index, force=force)
+        return _display_from_source(path.parent / "display", path.stem, path) if thumbnail else path
 
 
 def _render_artwork_scene_unlocked(artwork: Artwork, index: int) -> Path:
@@ -747,7 +849,7 @@ def _render_artwork_scene_unlocked(artwork: Artwork, index: int) -> Path:
     if artwork.render_mode == "direct":
         mockup_art = _cached_direct_mockup_canvas(artwork.image_path, _print_preview_version(artwork))
     else:
-        mockup_art = fit_mockup_canvas(_cached_print_canvas(artwork))
+        mockup_art = _cached_legacy_mockup_canvas(artwork)
     result = render_scene(scenes[index - 1], mockup_art, calibrations[index - 1])
     preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
     preview_dir.mkdir(parents=True, exist_ok=True)
@@ -758,15 +860,15 @@ def _render_artwork_scene_unlocked(artwork: Artwork, index: int) -> Path:
     return output_path
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=6)
 def _cached_direct_mockup_canvas(image_path: str, version: str) -> Image.Image:
     del version
     with Image.open(image_path) as source:
         return fit_mockup_canvas(source, direct=True)
 
 
-@lru_cache(maxsize=4)
-def _cached_print_canvas_bytes(
+@lru_cache(maxsize=2)
+def _legacy_mockup_for_revision(
     image_path: str,
     modified_ns: int,
     file_size: int,
@@ -779,7 +881,7 @@ def _cached_print_canvas_bytes(
     visible: bool,
     placement: str,
     renderer_version: str,
-) -> bytes:
+) -> Image.Image:
     del modified_ns, file_size, renderer_version
     source_path = Path(image_path)
     with Image.open(source_path) as source:
@@ -796,15 +898,13 @@ def _cached_print_canvas_bytes(
             "placement": placement,
         })
         canvas = fit_print_canvas(source, Artwork(**data))
-    output = io.BytesIO()
-    canvas.save(output, format="PNG", compress_level=1)
-    return output.getvalue()
+    return fit_mockup_canvas(canvas)
 
 
-def _cached_print_canvas(artwork: Artwork) -> Image.Image:
+def _cached_legacy_mockup_canvas(artwork: Artwork) -> Image.Image:
     image_path = Path(artwork.image_path)
     stat = image_path.stat()
-    payload = _cached_print_canvas_bytes(
+    return _legacy_mockup_for_revision(
         str(image_path.resolve()),
         stat.st_mtime_ns,
         stat.st_size,
@@ -818,12 +918,6 @@ def _cached_print_canvas(artwork: Artwork) -> Image.Image:
         artwork.placement,
         RENDERER_VERSION,
     )
-    with Image.open(io.BytesIO(payload)) as result:
-        return result.convert("RGBA")
-
-
-def _render_missing_previews(artwork: Artwork) -> list[Path]:
-    return _ensure_artwork_previews_current(artwork, force=True)
 
 
 def _update_job(job_id: str, **values: Any) -> None:
@@ -1065,9 +1159,9 @@ def _run_generation(
             composition_check=check_direct_artwork_format(image),
             reference_name=reference_name,
         )
-        _update_job(job_id, artwork_id=artwork_id)
         with _print_preview_lock(artwork_id):
             _save_artwork(artwork)
+            _update_job(job_id, artwork_id=artwork_id)
         if _direct_artwork_is_blocked(artwork):
             _update_job(
                 job_id, status="failed", stage="failed", progress=100,
@@ -1087,9 +1181,6 @@ def _run_generation(
                 message=f"场景预览 {index}/8 已处理。",
                 preview_errors=preview_errors,
             )
-        if not preview_errors:
-            with _print_preview_lock(artwork_id):
-                _write_preview_renderer_version(artwork_id, artwork.render_mode)
         _update_job(
             job_id,
             status="succeeded",
@@ -1402,9 +1493,6 @@ def _run_customer_image_job(
                 _render_artwork_scene(artwork, index)
             except Exception as exc:
                 preview_errors.append({"index": index, "message": str(exc)})
-        if not preview_errors:
-            with _print_preview_lock(artwork.artwork_id):
-                _write_preview_renderer_version(artwork.artwork_id)
         _customer_job_update(
             job_id,
             status="succeeded",
@@ -1852,6 +1940,7 @@ def get_customer_image_processing(intake_id: str):
 @app.get("/api/templates")
 def templates():
     scenes = ensure_scenes()
+    available = len(scenes) == 8 and len(load_calibrations()) == 8
     return {
         "template": "UV Apple iPhone 17 Pro Max · 天眼阶梯",
         "width_px": PRINT_WIDTH,
@@ -1865,8 +1954,9 @@ def templates():
             {
                 "index": index,
                 "name": SCENE_NAMES[index - 1],
-                "available": len(scenes) == 8 and len(load_calibrations()) == 8,
+                "available": available,
                 "url": f"/api/scenes/{index}.png?v={_scene_file_version(scenes[index - 1])}",
+                "thumbnail_url": f"/api/scenes/{index}.webp?v={DISPLAY_VERSION}-{_scene_file_version(scenes[index - 1])}",
             }
             for index in range(1, 9)
         ],
@@ -1898,15 +1988,25 @@ def _direct_prompt(prompt: str, style: str, placement: str, model: str, *, refer
 
 
 @app.get("/api/scenes/{index}.png")
-def scene_image(index: int):
+def scene_image(index: int, request: Request):
     scenes = ensure_scenes()
     if index < 1 or index > len(scenes):
         raise HTTPException(status_code=404, detail="场景不存在。")
-    return FileResponse(
-        scenes[index - 1],
-        media_type="image/png",
-        headers={"Cache-Control": IMAGE_CACHE_CONTROL},
-    )
+    return _preview_file(request, scenes[index - 1], "image/png", IMAGE_CACHE_CONTROL)
+
+
+def _ensure_template_display(index: int) -> Path:
+    scenes = ensure_scenes()
+    if index < 1 or index > len(scenes):
+        raise HTTPException(status_code=404, detail="场景不存在。")
+    with _print_preview_lock(f"template-scene-{index}"):
+        return _display_from_source(USER_DIR / "scene_display", f"scene_{index:02d}", scenes[index - 1])
+
+
+@app.get("/api/scenes/{index}.webp")
+async def template_display(index: int, request: Request):
+    path = await _preview_work(_ensure_template_display, index)
+    return _preview_file(request, path, "image/webp", IMAGE_CACHE_CONTROL)
 
 
 @app.get("/api/template/overlay.png")
@@ -1955,24 +2055,36 @@ def list_artworks():
 
 @app.get("/api/artworks/{artwork_id}")
 def get_artwork(artwork_id: str):
-    artwork = _load_artwork(artwork_id)
-    if _direct_artwork_is_blocked(artwork):
-        return _public_artwork(artwork)
-    try:
-        _ensure_artwork_previews_current(artwork)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return _public_artwork(artwork)
+    return _public_artwork(_load_artwork(artwork_id))
 
 
 @app.get("/api/artworks/{artwork_id}/image")
-def artwork_image(artwork_id: str):
+def artwork_image(artwork_id: str, request: Request):
     artwork = _load_artwork(artwork_id)
-    return FileResponse(
-        artwork.image_path,
-        media_type="image/png",
-        headers={"Cache-Control": IMAGE_CACHE_CONTROL},
-    )
+    return _preview_file(request, Path(artwork.image_path), "image/png", IMAGE_CACHE_CONTROL)
+
+
+async def _artwork_display_response(artwork_id: str, request: Request, print_display: bool):
+    artwork = await run_in_threadpool(_load_artwork, artwork_id)
+    try:
+        if print_display:
+            _require_direct_artwork_format(artwork)
+        path = _artwork_display_path(artwork, print_display=print_display)
+        if not path.is_file():
+            path = await _preview_work(_ensure_artwork_display, artwork_id, print_display)
+        return _preview_file(request, path, "image/webp")
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/artworks/{artwork_id}/thumbnail.webp")
+async def artwork_thumbnail(artwork_id: str, request: Request):
+    return await _artwork_display_response(artwork_id, request, False)
+
+
+@app.get("/api/artworks/{artwork_id}/print-display.webp")
+async def artwork_print_display(artwork_id: str, request: Request):
+    return await _artwork_display_response(artwork_id, request, True)
 
 
 def _reference_image_path(artwork: Artwork) -> Path:
@@ -1991,7 +2103,7 @@ def artwork_reference_image(artwork_id: str):
 
 
 @app.get("/api/artworks/{artwork_id}/print-preview.png")
-def print_preview(artwork_id: str, overlay: bool = False):
+def print_preview(artwork_id: str, request: Request, overlay: bool = False):
     artwork = _load_artwork(artwork_id)
     try:
         _require_direct_artwork_format(artwork)
@@ -1999,11 +2111,7 @@ def print_preview(artwork_id: str, overlay: bool = False):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     version = _print_preview_version(artwork)
     preview_path = _ensure_print_preview(artwork, version, overlay)
-    return FileResponse(
-        preview_path,
-        media_type="image/png",
-        headers={"Cache-Control": IMAGE_CACHE_CONTROL},
-    )
+    return _preview_file(request, preview_path, "image/png", IMAGE_CACHE_CONTROL)
 
 
 @app.put("/api/artworks/{artwork_id}")
@@ -2044,6 +2152,7 @@ def _update_artwork(artwork_id, body):
     artwork = _load_artwork(artwork_id)
     if artwork.render_mode == "direct":
         raise HTTPException(status_code=409, detail="整幅直出使用原图构图，尺寸、位置等图层参数已锁定。")
+    previous_version = _print_preview_version(artwork)
     limits = {
         "scale": (10, 200),
         "rotation": (-180, 180),
@@ -2062,12 +2171,18 @@ def _update_artwork(artwork_id, body):
             setattr(artwork, field, value)
     if "visible" in body:
         artwork.visible = bool(body["visible"])
+    if previous_version != _print_preview_version(artwork):
+        _preview_renderer_version_path(artwork_id, artwork.render_mode).unlink(missing_ok=True)
     _save_artwork(artwork)
     return _public_artwork(artwork)
 
 
 @app.post("/api/artworks/{artwork_id}/direct-fit")
-def direct_fit_artwork(artwork_id: str):
+async def direct_fit_artwork(artwork_id: str):
+    return await _preview_work(_direct_fit_artwork, artwork_id)
+
+
+def _direct_fit_artwork(artwork_id: str):
     with _print_preview_lock(artwork_id):
         artwork = _load_artwork(artwork_id)
         if artwork.source_type != "generated":
@@ -2268,46 +2383,65 @@ def get_generation(job_id: str):
         return dict(job)
 
 
+def _rerender_artwork(artwork_id: str):
+    with _print_preview_lock(artwork_id):
+        artwork = _load_artwork(artwork_id)
+        _ensure_artwork_previews_unlocked(artwork, force=True)
+        return _public_artwork(artwork)
+
+
 @app.post("/api/artworks/{artwork_id}/previews")
-def render_all_previews(artwork_id: str):
-    artwork = _load_artwork(artwork_id)
+async def render_all_previews(artwork_id: str):
     try:
-        _render_missing_previews(artwork)
+        return await _preview_work(_rerender_artwork, artwork_id)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return _public_artwork(artwork)
 
 
 @app.post("/api/artworks/{artwork_id}/previews/{index}")
-def render_one_preview(artwork_id: str, index: int):
-    artwork = _load_artwork(artwork_id)
+async def render_one_preview(artwork_id: str, index: int):
+    if not 1 <= index <= 8:
+        raise HTTPException(status_code=404, detail="场景不存在。")
     try:
-        _ensure_artwork_previews_current(artwork)
-        output_path = _render_artwork_scene(artwork, index)
+        output_path = await _preview_work(_prepare_artwork_scene, artwork_id, index, True)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    value = _public_artwork(artwork)
+    value = await run_in_threadpool(get_artwork, artwork_id)
     value["rendered_scene"] = {"index": index, "file": output_path.name}
     return value
 
 
-@app.get("/api/artworks/{artwork_id}/previews/{index}.png")
-def preview_image(artwork_id: str, index: int):
-    artwork = _load_artwork(artwork_id)
-    if index < 1 or index > 8:
+async def _scene_response(artwork_id: str, index: int, request: Request, thumbnail: bool):
+    artwork = await run_in_threadpool(_load_artwork, artwork_id)
+    if not 1 <= index <= 8:
         raise HTTPException(status_code=404, detail="场景不存在。")
     try:
-        _ensure_artwork_previews_current(artwork)
+        _require_direct_artwork_format(artwork)
+        path = _cached_scene_path(artwork, index, thumbnail)
+        if path is None:
+            path = await _preview_work(_prepare_artwork_scene, artwork_id, index, False, thumbnail)
+        media_type = "image/webp" if thumbnail else "image/png"
+        versioned_png = not thumbnail and request.query_params.get("v") == _scene_file_version(path)
+        cache_control = IMAGE_CACHE_CONTROL if versioned_png else REVALIDATE_IMAGE
+        return _preview_file(request, path, media_type, cache_control)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    image_path = _scene_preview_dir(artwork_id, artwork.render_mode) / f"scene_{index:02d}.png"
-    if not image_path.is_file():
-        raise HTTPException(status_code=404, detail="这张场景预览尚未生成。")
-    return FileResponse(
-        image_path,
-        media_type="image/png",
-        headers={"Cache-Control": IMAGE_CACHE_CONTROL},
-    )
+
+
+@app.get("/api/artworks/{artwork_id}/previews/{index}.png")
+async def preview_image(artwork_id: str, index: int, request: Request):
+    return await _scene_response(artwork_id, index, request, False)
+
+
+@app.get("/api/artworks/{artwork_id}/previews/{index}.webp")
+async def preview_thumbnail(artwork_id: str, index: int, request: Request):
+    return await _scene_response(artwork_id, index, request, True)
 
 
 def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
@@ -2373,7 +2507,11 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
 
 
 @app.post("/api/artworks/{artwork_id}/export")
-def export_artwork(artwork_id: str, body: dict[str, Any]):
+async def export_artwork(artwork_id: str, body: dict[str, Any]):
+    return await _preview_work(_export_artwork, artwork_id, body)
+
+
+def _export_artwork(artwork_id: str, body: dict[str, Any]):
     with _print_preview_lock(artwork_id):
         artwork = _load_artwork(artwork_id)
         product_id = str(body.get("product_id", "")).strip()
