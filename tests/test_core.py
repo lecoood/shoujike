@@ -264,7 +264,7 @@ class PrintWorkflowTests(unittest.TestCase):
                 self.assertFalse(passed)
                 self.assertGreater(details["camera_overlap_pixels"], 0)
 
-    def test_template_overlay_shows_estimated_print_and_subject_safe_areas(self):
+    def test_template_overlay_shows_print_area_and_camera_module_keepout(self):
         overlay = app.build_template_overlay()
         self.assertEqual(overlay.size, (app.PRINT_WIDTH, app.PRINT_HEIGHT))
         self.assertGreater(overlay.getpixel((app.PRINT_WIDTH // 2, app.PRINT_HEIGHT // 2))[3], 0)
