@@ -37,10 +37,11 @@ RENDERER_VERSION = "background-only-extend-2"
 MOCKUP_WIDTH = 1575
 MOCKUP_HEIGHT = 3150
 DIRECT_ASPECT_TOLERANCE = 0.02
-DIRECT_CAMERA_FRACTION = 0.35
 TEMPLATE_REFERENCE = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
 PRINTABLE_AREA_MASK = APP_ROOT / "assets" / "templates" / "printable_area_1132x2264.png"
 SUBJECT_SAFE_AREA_MASK = APP_ROOT / "assets" / "templates" / "subject_safe_area_1132x2264.png"
+# Must be supplied from the manufacturer's measured die-line, not estimated from a screenshot.
+CAMERA_EXCLUSION_MASK = APP_ROOT / "assets" / "templates" / "camera_exclusion_area_1132x2264.png"
 CUSTOMER_IMAGE_BUDGET_RMB = 2.0
 AUTO_PALETTE_GUIDANCE = (
     "遵循指定颜色；未指定时按主体、风格和氛围自动配色，区分背景、主体与点缀，保持适合手机壳印花的层次。"
@@ -52,9 +53,9 @@ CAMERA_SAFE_COMPOSITION_GUIDANCE = (
 )
 DIRECT_COMPOSITION_GUIDANCE = (
     f"按 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、比例 1:2 的纵向参考画布构图。"
-    f"顶部 {DIRECT_CAMERA_FRACTION:.0%} 仅放背景、纹理和非关键装饰，预留摄像头遮挡。"
-    "主图及所有关联物体的完整轮廓都要位于紫色打印区域内，向内留出黄色安全线的余量，避开镜头孔、壳边和圆角。"
-    "主体优先集中于横向 20%–80%、纵向 42%–73% 的下方中央，避免特写把关键部分截断。"
+    "整张画布均可用于设计，顶部允许出现汽车、人物、Logo、文字、图案和装饰，不设置固定高度的顶部禁区。"
+    "主图及所有关联物体的完整轮廓必须位于实际可打印区域内；仅避开真实摄像头孔及厂家确认的安全余量。"
+    "不要自行推测摄像头位置或绘制镜头孔。允许上方、中央、下方及不对称构图，不强制主体集中在下方。"
     "背景自然连续铺满四边，延续边缘纹理与细节。只生成平面图案，不画参考线、遮罩颜色、手机壳或镜头。"
 )
 SCENE_NAMES = [
@@ -562,7 +563,7 @@ def _can_fit_directly(size: tuple[int, int]) -> bool:
 
 
 def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
-    """Verify the original image before its full frame goes to print or a mockup."""
+    """Verify printable bounds and manufacturer-defined camera exclusion geometry."""
     source = ImageOps.exif_transpose(image).convert("RGBA")
     result = {"source_size": list(source.size)}
     if not _can_fit_directly(source.size):
@@ -580,24 +581,53 @@ def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
         subject_pixels = int(np.count_nonzero(subject))
         if subject.shape != (source.height, source.width) or not subject_pixels:
             raise ValueError("Missing or mismatched subject mask")
-        with Image.open(PRINTABLE_AREA_MASK) as template_mask:
-            printable = np.asarray(template_mask.convert("L").resize(source.size, Image.Resampling.NEAREST)) > 0
-    except Exception:
-        logging.getLogger(__name__).debug("Could not verify direct-print composition.", exc_info=True)
-        return {**result, "status": "unverified", "message": "暂时无法确认主体是否完整位于紫色打印区，已保留原图。"}
 
-    # Camera space is reserved even where the purple reference includes an area beside the cutout.
-    printable[:round(source.height * DIRECT_CAMERA_FRACTION)] = False
-    outside = int(np.count_nonzero(subject & ~printable))
+        with Image.open(PRINTABLE_AREA_MASK) as template_mask:
+            printable = np.asarray(
+                template_mask.convert("L").resize(source.size, Image.Resampling.NEAREST)
+            ) >= 128
+
+        # No estimated camera coordinates and no blanket top strip are accepted.
+        # The measured manufacturer mask is mandatory; fail closed if it is absent.
+        if not CAMERA_EXCLUSION_MASK.is_file():
+            raise FileNotFoundError(
+                f"Manufacturer camera exclusion mask is missing: {CAMERA_EXCLUSION_MASK}"
+            )
+        with Image.open(CAMERA_EXCLUSION_MASK) as camera_image:
+            camera_exclusion = np.asarray(
+                camera_image.convert("L").resize(source.size, Image.Resampling.NEAREST)
+            ) >= 128
+        if camera_exclusion.shape != subject.shape:
+            raise ValueError("Camera exclusion mask dimensions do not match artwork")
+    except Exception:
+        logging.getLogger(__name__).exception("Could not verify direct-print composition.")
+        return {
+            **result,
+            "status": "unverified",
+            "message": "无法读取经过厂家确认的摄像头避让模板或打印区域，已保留原图并暂停合成与导出。",
+        }
+
+    outside_printable = subject & ~printable
+    camera_overlap = subject & camera_exclusion
+    outside_count = int(np.count_nonzero(outside_printable))
+    camera_count = int(np.count_nonzero(camera_overlap))
+    violations = []
+    if outside_count:
+        violations.append("主体超出紫色打印区")
+    if camera_count:
+        violations.append("主体进入真实摄像头孔或安全余量")
+
     return {
         **result,
-        "status": "out_of_bounds" if outside else "passed",
-        "message": "检测到主体超出紫色打印区或进入顶部摄像头避让区。" if outside else "主体通过紫色打印区检查。",
+        "status": "out_of_bounds" if violations else "passed",
+        "message": "；".join(violations) + "。" if violations else "主体通过打印区域和摄像头避让检查。",
         "subject_bounds": list(bounds),
         "subject_coverage": coverage,
-        "outside_print_ratio": outside / subject_pixels,
+        "outside_print_ratio": outside_count / subject_pixels,
+        "camera_overlap_ratio": camera_count / subject_pixels,
+        "outside_print_pixels": outside_count,
+        "camera_overlap_pixels": camera_count,
     }
-
 
 def build_template_overlay() -> Image.Image:
     if not TEMPLATE_REFERENCE.is_file():
@@ -630,15 +660,28 @@ def build_template_overlay() -> Image.Image:
         if len(points) > 2:
             draw.line(points + [points[0]], fill=(255, 190, 0, 230), width=3)
 
-    camera_safe_line = round(PRINT_HEIGHT * 0.35)
-    dash_width = 34
-    gap_width = 20
-    for x in range(0, PRINT_WIDTH, dash_width + gap_width):
-        draw.line(
-            (x, camera_safe_line, min(x + dash_width, PRINT_WIDTH - 1), camera_safe_line),
-            fill=(255, 190, 0, 230),
-            width=3,
+    # Draw the measured camera exclusion shape when the manufacturer mask is available.
+    # Do not draw a misleading full-width 35% camera boundary.
+    if CAMERA_EXCLUSION_MASK.is_file():
+        with Image.open(CAMERA_EXCLUSION_MASK) as camera_image:
+            camera_pixels = np.asarray(
+                camera_image.convert("L").resize(
+                    (PRINT_WIDTH, PRINT_HEIGHT), Image.Resampling.NEAREST
+                )
+            )
+        camera_contours, _ = cv2.findContours(
+            (camera_pixels >= 128).astype(np.uint8),
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
         )
+        for contour in camera_contours:
+            points = [tuple(map(int, point)) for point in contour.reshape(-1, 2)]
+            if len(points) > 2:
+                draw.line(
+                    points + [points[0]],
+                    fill=(255, 50, 50, 240),
+                    width=4,
+                )
     return overlay
 
 
