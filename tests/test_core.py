@@ -26,6 +26,7 @@ class PrintWorkflowTests(unittest.TestCase):
         self.assertIn("避开镜头孔、壳边和圆角", default_prompt)
         self.assertIn("宽≤画布70%、高≤35%", default_prompt)
         self.assertIn("中心位于画布高度60%–75%", default_prompt)
+        self.assertIn("避开镜头孔、壳边和圆角", default_prompt)
         self.assertIn("顶部35%仅放背景、纹理和非关键装饰", default_prompt)
         self.assertIn("背景铺满边缘，不裁主体", default_prompt)
         self.assertIn("即使指定大特写或上方构图", default_prompt)
@@ -41,35 +42,59 @@ class PrintWorkflowTests(unittest.TestCase):
         text = "圣诞老人、完整驯鹿、雪橇和礼物，背景是冬夜街景"
         prompt = app.build_image_prompt(text, "平面插画", "满版", "seedream-image-v5.0-pro", direct=True)
         self.assertTrue(prompt.startswith(text + "\n"))
-        for requirement in ("1132 × 2264 px", "比例 1:2", "顶部 35%", "所有关联物体的完整轮廓", "紫色打印区域内", "黄色安全线", "背景自然连续铺满四边"):
+        for requirement in ("1132 × 2264 px", "比例 1:2", "顶部允许出现汽车", "真实摄像头孔", "实际可打印区域内", "不强制主体集中在下方", "背景自然连续铺满四边"):
             self.assertIn(requirement, prompt)
         self.assertLessEqual(len(prompt), 600)
         with self.assertRaisesRegex(ValueError, "600"):
             app.build_image_prompt("赛车" * 300, "商业摄影", "满版", "seedream-image-v5.0-pro", direct=True)
 
-    def test_direct_composition_validates_all_subjects_against_real_template(self):
+    def test_direct_composition_checks_print_area_and_measured_camera_mask_only(self):
         image = Image.new("RGB", (160, 320), (36, 62, 90))
         mask = Image.new("L", image.size, 0)
         draw = ImageDraw.Draw(mask)
-        draw.rectangle((45, 175, 72, 221), fill=255)
+        draw.rectangle((45, 20, 72, 50), fill=255)  # top logo outside camera
         draw.rectangle((90, 162, 117, 222), fill=255)
-        with patch("workbench_core.segment_customer_subject", side_effect=lambda source: (mask, mask.getbbox(), 0.05)):
-            self.assertEqual(validate_direct_artwork(image)["status"], "passed")
-            # A related object inside the purple reference beside the camera still must avoid the top reserve.
-            draw.rectangle((109, 40, 120, 48), fill=255)
-            details = validate_direct_artwork(image)
-            self.assertEqual(details["status"], "out_of_bounds")
-            self.assertGreater(details["outside_print_ratio"], 0)
+        camera_mask = Image.new("L", image.size, 0)
+        ImageDraw.Draw(camera_mask).rectangle((5, 5, 30, 35), fill=255)
+
+        with tempfile.TemporaryDirectory() as directory:
+            camera_path = Path(directory) / "camera.png"
+            camera_mask.save(camera_path)
+            with patch("workbench_core.CAMERA_EXCLUSION_MASK", camera_path), \
+                 patch("workbench_core.segment_customer_subject", side_effect=lambda source: (mask, mask.getbbox(), 0.05)):
+                details = validate_direct_artwork(image)
+                self.assertEqual(details["status"], "passed")
+                self.assertEqual(details["camera_overlap_pixels"], 0)
+                self.assertEqual(details["outside_print_pixels"], 0)
+
+                # Move an object into the measured camera exclusion shape.
+                draw.rectangle((10, 10, 20, 20), fill=255)
+                details = validate_direct_artwork(image)
+                self.assertEqual(details["status"], "out_of_bounds")
+                self.assertGreater(details["camera_overlap_pixels"], 0)
 
         mask = Image.new("L", image.size, 0)
         ImageDraw.Draw(mask).rectangle((5, 175, 59, 220), fill=255)
-        with patch("workbench_core.segment_customer_subject", return_value=(mask, mask.getbbox(), 0.05)):
-            self.assertEqual(validate_direct_artwork(image)["status"], "out_of_bounds")
+        with tempfile.TemporaryDirectory() as directory:
+            camera_path = Path(directory) / "camera.png"
+            Image.new("L", image.size, 0).save(camera_path)
+            with patch("workbench_core.CAMERA_EXCLUSION_MASK", camera_path), \
+                 patch("workbench_core.segment_customer_subject", return_value=(mask, mask.getbbox(), 0.05)):
+                self.assertEqual(validate_direct_artwork(image)["status"], "out_of_bounds")
 
         with patch("workbench_core.segment_customer_subject", side_effect=RuntimeError("unavailable")) as segment:
             self.assertEqual(validate_direct_artwork(Image.new("RGB", (160, 240)))["status"], "incompatible")
             segment.assert_not_called()
             self.assertEqual(validate_direct_artwork(image)["status"], "unverified")
+
+    def test_direct_validation_fails_closed_when_camera_mask_is_missing(self):
+        image = Image.new("RGB", (160, 320), (36, 62, 90))
+        mask = Image.new("L", image.size, 255)
+        with patch("workbench_core.CAMERA_EXCLUSION_MASK", Path("missing-camera-mask.png")), \
+             patch("workbench_core.segment_customer_subject", return_value=(mask, mask.getbbox(), 0.5)):
+            result = validate_direct_artwork(image)
+        self.assertEqual(result["status"], "unverified")
+        self.assertIn("摄像头避让模板", result["message"])
 
     def test_direct_canvases_preserve_original_edges_without_legacy_adaptation(self):
         source = Image.new("RGBA", (150, 300), (24, 47, 89, 255))
