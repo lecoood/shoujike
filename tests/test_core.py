@@ -63,7 +63,7 @@ class PrintWorkflowTests(unittest.TestCase):
             camera_path.write_text(json.dumps({
                 "canvas_size_px": [1132, 2264],
                 "shape": "rounded_rectangle",
-                "bounds_px": [5, 5, 31, 36],
+                "bounds_px": [35, 35, 220, 255],
                 "radius_px": 5,
                 "production_ready": True,
                 "measurement_status": "test_fixture",
@@ -88,7 +88,7 @@ class PrintWorkflowTests(unittest.TestCase):
             camera_path.write_text(json.dumps({
                 "canvas_size_px": [1132, 2264],
                 "shape": "rounded_rectangle",
-                "bounds_px": [5, 5, 31, 36],
+                "bounds_px": [35, 35, 220, 255],
                 "radius_px": 5,
                 "production_ready": True,
                 "measurement_status": "test_fixture",
