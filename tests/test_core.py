@@ -47,15 +47,15 @@ class PrintWorkflowTests(unittest.TestCase):
 
     def test_direct_composition_checks_print_area_and_measured_camera_mask_only(self):
         image = Image.new("RGB", (160, 320), (36, 62, 90))
-        mask = Image.new("L", image.size, 0)
-        draw = ImageDraw.Draw(mask)
+        subject = Image.new("L", image.size, 0)
+        draw = ImageDraw.Draw(subject)
         draw.rectangle((45, 20, 72, 50), fill=255)  # top logo outside camera
         draw.rectangle((90, 162, 117, 222), fill=255)
-        camera_mask = Image.new("L", image.size, 0)
-        ImageDraw.Draw(camera_mask).rectangle((5, 5, 30, 35), fill=255)
 
         with tempfile.TemporaryDirectory() as directory:
-            camera_path = Path(directory) / "camera.json"
+            directory = Path(directory)
+            camera_path = directory / "camera.json"
+            print_path = directory / "printable.png"
             camera_path.write_text(json.dumps({
                 "canvas_size_px": [1132, 2264],
                 "shape": "rounded_rectangle",
@@ -64,34 +64,35 @@ class PrintWorkflowTests(unittest.TestCase):
                 "production_ready": True,
                 "measurement_status": "test_fixture",
             }), encoding="utf-8")
-            with patch("workbench_core.CAMERA_EXCLUSION_MASK", camera_path), \
-                 patch("workbench_core.segment_customer_subject", side_effect=lambda source: (mask, mask.getbbox(), 0.05)):
-                details = validate_direct_artwork(image)
-                self.assertEqual(details["status"], "passed")
-                self.assertEqual(details["camera_overlap_pixels"], 0)
-                self.assertEqual(details["outside_print_pixels"], 0)
+            Image.new("L", (1132, 2264), 255).save(print_path)
 
-                # Move an object into the measured camera exclusion shape.
-                draw.rectangle((10, 10, 20, 20), fill=255)
-                details = validate_direct_artwork(image)
-                self.assertEqual(details["status"], "out_of_bounds")
-                self.assertGreater(details["camera_overlap_pixels"], 0)
+            def validate(mask):
+                with patch("workbench_core.CAMERA_EXCLUSION_MASK", camera_path), \
+                     patch("workbench_core.PRINTABLE_AREA_MASK", print_path), \
+                     patch("workbench_core.segment_customer_subject", return_value=(mask, mask.getbbox(), 0.05)):
+                    return validate_direct_artwork(image)
 
-        mask = Image.new("L", image.size, 0)
-        ImageDraw.Draw(mask).rectangle((5, 175, 59, 220), fill=255)
-        with tempfile.TemporaryDirectory() as directory:
-            camera_path = Path(directory) / "camera.json"
-            camera_path.write_text(json.dumps({
-                "canvas_size_px": [1132, 2264],
-                "shape": "rounded_rectangle",
-                "bounds_px": [35, 35, 220, 255],
-                "radius_px": 5,
-                "production_ready": True,
-                "measurement_status": "test_fixture",
-            }), encoding="utf-8")
-            with patch("workbench_core.CAMERA_EXCLUSION_MASK", camera_path), \
-                 patch("workbench_core.segment_customer_subject", return_value=(mask, mask.getbbox(), 0.05)):
-                self.assertEqual(validate_direct_artwork(image)["status"], "out_of_bounds")
+            result = validate(subject)
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(result["camera_overlap_pixels"], 0)
+            self.assertEqual(result["outside_print_pixels"], 0)
+
+            # Any subject inside the complete rounded-rectangle camera module is rejected.
+            camera_subject = subject.copy()
+            ImageDraw.Draw(camera_subject).rectangle((10, 10, 20, 20), fill=255)
+            result = validate(camera_subject)
+            self.assertEqual(result["status"], "out_of_bounds")
+            self.assertGreater(result["camera_overlap_pixels"], 0)
+
+            # Printable-area overflow is independently rejected.
+            printable = np.full((2264, 1132), 255, dtype=np.uint8)
+            printable[1700:1900, 0:450] = 0
+            Image.fromarray(printable).save(print_path)
+            outside_subject = Image.new("L", image.size, 0)
+            ImageDraw.Draw(outside_subject).rectangle((5, 240, 55, 270), fill=255)
+            result = validate(outside_subject)
+            self.assertEqual(result["status"], "out_of_bounds")
+            self.assertGreater(result["outside_print_pixels"], 0)
 
         with patch("workbench_core.segment_customer_subject", side_effect=RuntimeError("unavailable")) as segment:
             self.assertEqual(validate_direct_artwork(Image.new("RGB", (160, 240)))["status"], "incompatible")
