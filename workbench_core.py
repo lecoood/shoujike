@@ -563,8 +563,8 @@ def _can_fit_directly(size: tuple[int, int]) -> bool:
     )
 
 
-def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
-    """Verify the original image before its full frame goes to print or a mockup."""
+def check_direct_artwork_format(image: Image.Image) -> dict[str, Any]:
+    """Verify the image can be resized to both direct output canvases."""
     source = ImageOps.exif_transpose(image).convert("RGBA")
     result = {"source_size": list(source.size)}
     if not _can_fit_directly(source.size):
@@ -575,30 +575,25 @@ def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
         }
     if source.getchannel("A").getextrema()[0] < 255:
         return {**result, "status": "incompatible", "message": "原图有透明区域。请生成背景铺满四边的作品。"}
+    return {**result, "status": "manual"}
 
+
+def resolve_direct_artwork_review(artwork: Artwork) -> dict[str, Any]:
+    review = artwork.composition_check
+    status = review.get("status")
+    if status in {"manual", "incompatible"}:
+        return review
+    if status in {"passed", "out_of_bounds", "unverified"}:
+        # Older direct artworks reached subject detection only after both format checks passed.
+        manual_review = {"status": "manual"}
+        if "source_size" in review:
+            manual_review["source_size"] = review["source_size"]
+        return manual_review
     try:
-        mask, bounds, coverage = segment_customer_subject(source)
-        subject = np.asarray(mask.convert("L")) >= 128
-        subject_pixels = int(np.count_nonzero(subject))
-        if subject.shape != (source.height, source.width) or not subject_pixels:
-            raise ValueError("Missing or mismatched subject mask")
-        with Image.open(PRINTABLE_AREA_MASK) as template_mask:
-            printable = np.asarray(template_mask.convert("L").resize(source.size, Image.Resampling.NEAREST)) > 0
-    except Exception:
-        logging.getLogger(__name__).debug("Could not verify direct-print composition.", exc_info=True)
-        return {**result, "status": "unverified", "message": "暂时无法确认主体是否完整位于紫色打印区，已保留原图。"}
-
-    # Camera space is reserved even where the purple reference includes an area beside the cutout.
-    printable[:round(source.height * DIRECT_CAMERA_FRACTION)] = False
-    outside = int(np.count_nonzero(subject & ~printable))
-    return {
-        **result,
-        "status": "out_of_bounds" if outside else "passed",
-        "message": "检测到主体超出紫色打印区或进入顶部摄像头避让区。" if outside else "主体通过紫色打印区检查。",
-        "subject_bounds": list(bounds),
-        "subject_coverage": coverage,
-        "outside_print_ratio": outside / subject_pixels,
-    }
+        with Image.open(artwork.image_path) as source:
+            return check_direct_artwork_format(source)
+    except (OSError, ValueError):
+        return {"status": "incompatible", "message": "原图无法读取，请重新生成。"}
 
 
 def build_template_overlay() -> Image.Image:

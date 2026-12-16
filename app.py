@@ -49,6 +49,7 @@ from workbench_core import (
     load_json,
     model_profile_from_data,
     render_scene,
+    resolve_direct_artwork_review,
     safe_name,
     save_json,
 )
@@ -821,13 +822,18 @@ class MainWindow(QMainWindow):
             self.x_spin.setValue(0 if direct else artwork.x_offset)
             self.y_spin.setValue(0 if direct else artwork.y_offset)
         self.refresh_canvas()
-        self.scene_status.setText(composition_issue or f"已载入作品：{artwork.title}。可重新渲染 8 张样品预览。")
+        status = f"已载入作品：{artwork.title}。可重新渲染 8 张样品预览。"
+        if direct:
+            status = f"已载入作品：{artwork.title}。请用打印区参考线人工检查构图。"
+        self.scene_status.setText(composition_issue or status)
         self._schedule_draft_save()
 
     @staticmethod
     def _composition_issue(artwork: Artwork) -> str:
-        if artwork.render_mode == "direct" and artwork.composition_check.get("status") != "passed":
-            return artwork.composition_check.get("message") or "原图尚未通过紫色打印区检查。"
+        if artwork.render_mode == "direct":
+            review = resolve_direct_artwork_review(artwork)
+            if review.get("status") != "manual":
+                return review.get("message") or "原图不适合整幅直出。"
         return ""
 
     def _sync_selected_artwork(self):
@@ -909,7 +915,7 @@ class MainWindow(QMainWindow):
         for index, pixmap in enumerate(self.preview_pixmaps):
             self.preview_cards[index].setPixmap(pixmap.scaled(135, 102, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         self.export_button.setEnabled(True)
-        self.scene_status.setText("8 张样品图已完成渲染。")
+        self.scene_status.setText("8 张样品图已完成渲染。请人工检查构图。" if artwork.render_mode == "direct" else "8 张样品图已完成渲染。")
         self.statusBar().showMessage("8 张样品图渲染完成。", 5000)
 
     def render_one_scene(self, index: int):

@@ -7,7 +7,7 @@
   <title>印物工作台 · 天眼阶梯</title>
   <link rel="stylesheet" href="/static/style.css?v=20261216">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
-  <script defer src="/static/app.js?v=20261216.1"></script>
+  <script defer src="/static/app.js?v=20261216.2"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -215,7 +215,7 @@
             <div class="field"><label for="delivery-artwork">选择作品</label><select id="delivery-artwork"><option value="">选择已保存作品</option></select></div>
             <div class="field"><label for="product-id">商品 ID</label><input id="product-id" placeholder="例如 CASE-001"></div>
             <div class="delivery-contents"><strong>交付包内容</strong><span>500 DPI 生产 TIFF</span><span>合成检查 PNG</span><span>8 张商品场景 JPG</span><span>交付参数清单 JSON</span></div>
-            <p class="form-message error hidden" id="delivery-composition-message" role="status"></p>
+            <p class="form-message hidden" id="delivery-composition-message" role="status"></p>
             <button class="button-primary full-button" id="export-button">打包并下载</button><div class="form-message" id="delivery-message" role="status"></div>
           </section>
           <section class="panel delivery-note"><div class="delivery-icon">⇩</div><h2>文件在本机生成</h2><p>生产图、场景 JPG 和清单保存在工作台的交付目录。下载包内使用商品 ID 统一命名，场景图只替换印花，不包含在生产 TIFF 中。</p><div class="note-spec"><span>印刷画布</span><strong>1618 × 3289 px</strong><span>分辨率</span><strong>500 DPI</strong><span>商品预览</span><strong>8 张 JPG</strong></div></section>

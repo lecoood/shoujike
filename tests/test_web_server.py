@@ -291,7 +291,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
 
         with (
             patch.object(web_server, "generate_image", side_effect=mocked_image) as generate,
-            patch.object(web_server, "validate_direct_artwork", return_value={"status": "passed", "message": ""}),
+            patch("workbench_core.segment_customer_subject", side_effect=AssertionError("unexpected subject detection")) as segment,
         ):
             response = self.request("POST", "/api/generations", headers=headers, cookies=cookie,
                                     json={"prompt": "blue circle", "profile_id": profile_id,
@@ -307,6 +307,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertEqual(job["status"], "succeeded", job)
             self.assertFalse(job["preview_errors"], job)
             generate.assert_called_once()
+            segment.assert_not_called()
         usage = store.member_usage(member["id"])
         self.assertEqual(usage["spent_rmb"], 0.5)
         self.assertEqual(usage["charges"][0]["state"], "actual")
@@ -753,7 +754,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(prompt_preview.status_code, 200, prompt_preview.text)
         with (
             patch.object(web_server, "generate_image", return_value=generated) as generate,
-            patch.object(web_server, "validate_direct_artwork", return_value={"status": "passed", "message": ""}) as validate,
+            patch("workbench_core.segment_customer_subject", side_effect=AssertionError("unexpected subject detection")) as segment,
         ):
             response = self.request("POST", "/api/generations", json=fields)
             self.assertEqual(response.status_code, 200, response.text)
@@ -761,7 +762,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(job["status"], "succeeded", job)
         self.assertFalse(job["preview_errors"], job)
         generate.assert_called_once()
-        validate.assert_called_once()
+        segment.assert_not_called()
         sent_prompt = generate.call_args.args[4]
         self.assertEqual(sent_prompt, prompt_preview.json()["prompt"])
         for requirement in ("60%", "31%", "20%–80%", "42%–73%", "车头", "车尾", "车轮", "标志", "文字"):
@@ -774,7 +775,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(artworks[0]["artwork_id"], artwork_id)
         self.assertEqual(artworks[0]["palette"], [])
         self.assertEqual(artworks[0]["render_mode"], "direct")
-        self.assertEqual(artworks[0]["composition_check"]["status"], "passed")
+        self.assertEqual(artworks[0]["composition_check"]["status"], "manual")
         self.assertTrue(all(scene["ready"] for scene in artworks[0]["previews"]))
         self.assertEqual(artworks[0]["preview_renderer_version"], web_server.DIRECT_RENDERER_VERSION)
         self.assertEqual(artworks[0]["expected_preview_renderer_version"], web_server.DIRECT_RENDERER_VERSION)
@@ -851,20 +852,17 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertEqual(self.request("GET", "/api/generations").json(), [])
         generate.assert_not_called()
 
-    def test_direct_composition_failures_preserve_original_without_scenes_or_retry(self):
+    def test_direct_format_failures_preserve_original_without_scenes_or_retry(self):
         self.save_seedream_profile()
         fields = {"prompt": "圣诞场景", "profile_id": "seedream-test", "style": "细腻纹理", "placement": "满版"}
-        for status, size, validation in (
-            ("incompatible", (64, 96), None),
-            ("out_of_bounds", (64, 128), {"status": "out_of_bounds", "message": "主体越界"}),
-            ("unverified", (64, 128), {"status": "unverified", "message": "无法检查主体"}),
+        for reason, source in (
+            ("ratio", Image.new("RGBA", (64, 96), (40, 95, 180, 255))),
+            ("transparency", Image.new("RGBA", (64, 128), (40, 95, 180, 128))),
         ):
-            with self.subTest(status=status):
-                source = Image.new("RGBA", size, (40, 95, 180, 255))
+            with self.subTest(reason=reason):
                 with (
                     patch.object(web_server, "generate_image", return_value=source) as generate,
-                    patch.object(web_server, "validate_direct_artwork", wraps=web_server.validate_direct_artwork,
-                                 **({"return_value": validation} if validation else {})),
+                    patch("workbench_core.segment_customer_subject", side_effect=AssertionError("unexpected subject detection")) as segment,
                     patch.object(web_server, "render_scene") as render,
                 ):
                     response = self.request("POST", "/api/generations", json=fields)
@@ -877,13 +875,13 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                     self.assertEqual(result.status_code, 200, result.text)
                     artwork = result.json()
                     self.assertEqual(artwork["render_mode"], "direct")
-                    self.assertEqual(artwork["composition_check"]["status"], status)
+                    self.assertEqual(artwork["composition_check"]["status"], "incompatible")
                     self.assertTrue(artwork["composition_check"]["message"])
                     self.assertTrue(all(not scene["ready"] for scene in artwork["previews"]))
                     original = self.request("GET", artwork["image_url"])
                     self.assertEqual(original.status_code, 200, original.text)
                     with Image.open(io.BytesIO(original.content)) as image:
-                        self.assertEqual(image.size, size)
+                        self.assertEqual(image.size, source.size)
                         self.assertEqual(image.tobytes(), source.tobytes())
                     for method, route, body in (
                         ("GET", "/print-preview.png", None),
@@ -895,11 +893,43 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                         blocked = self.request(method, artwork_url + route, json=body)
                         self.assertEqual(blocked.status_code, 422, blocked.text)
                     generate.assert_called_once()
+                    segment.assert_not_called()
                     render.assert_not_called()
-        self.assertEqual(len(self.request("GET", "/api/artworks").json()), 3)
+        self.assertEqual(len(self.request("GET", "/api/artworks").json()), 2)
         self.assertFalse(web_server.EXPORT_DIR.exists())
 
-    def test_legacy_artwork_converts_only_after_checks_pass_without_calling_model(self):
+    def test_historical_direct_artwork_reopens_after_old_subject_failures(self):
+        historical_ids = {"previous-outside": "out_of_bounds", "previous-unverified": "unverified"}
+        for artwork_id, status in historical_ids.items():
+            folder = self.save_artwork_fixture(artwork_id, passed=False)
+            metadata = web_server.load_json(folder / "artwork.json", {})
+            metadata["composition_check"] = {"status": status, "message": "旧主体检查未通过"}
+            web_server.save_json(folder / "artwork.json", metadata)
+
+        with (
+            patch.object(web_server, "generate_image") as generate,
+            patch("workbench_core.segment_customer_subject", side_effect=AssertionError("unexpected subject detection")) as segment,
+        ):
+            listing = self.request("GET", "/api/artworks")
+            self.assertEqual(listing.status_code, 200, listing.text)
+            self.assertEqual({item["artwork_id"]: item["composition_check"]["status"] for item in listing.json()},
+                             dict.fromkeys(historical_ids, "manual"))
+            for artwork_id in historical_ids:
+                with self.subTest(artwork_id=artwork_id):
+                    artwork_url = f"/api/artworks/{artwork_id}"
+                    result = self.request("GET", artwork_url)
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertEqual(result.json()["composition_check"]["status"], "manual")
+                    self.assertTrue(all(scene["ready"] for scene in result.json()["previews"]))
+                    self.assertEqual(self.request("GET", f"{artwork_url}/previews/1.png").status_code, 200)
+                    self.assertEqual(self.request("GET", f"{artwork_url}/print-preview.png").status_code, 200)
+            artwork_url = "/api/artworks/previous-outside"
+            exported = self.request("POST", f"{artwork_url}/export", json={"product_id": "MANUAL-REVIEW"})
+            self.assertEqual(exported.status_code, 200, exported.text)
+        generate.assert_not_called()
+        segment.assert_not_called()
+
+    def test_legacy_artwork_converts_after_format_compatibility_without_calling_model(self):
         folder = web_server.PROJECT_DIR / "legacy"
         folder.mkdir(parents=True)
         image_path = folder / "artwork.png"
@@ -916,31 +946,46 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         with (
             patch("workbench_core._artwork_subject_mask", return_value=None),
             patch.object(web_server, "generate_image") as generate,
-            patch.object(web_server, "validate_direct_artwork", side_effect=[
-                {"status": "out_of_bounds", "message": "主体越界"},
-                {"status": "passed", "message": ""},
-            ]),
+            patch("workbench_core.segment_customer_subject", side_effect=AssertionError("unexpected subject detection")) as segment,
         ):
             response = self.request("GET", artwork_url)
             self.assertEqual(response.status_code, 200, response.text)
             before = response.json()
             self.assertEqual(before["render_mode"], "legacy")
-            blocked = self.request("POST", f"{artwork_url}/direct-fit", json={})
-            self.assertEqual(blocked.status_code, 422, blocked.text)
-            after_rejection = self.request("GET", artwork_url).json()
-            for field in ("render_mode", "previews", "scale", "print_preview_version"):
-                self.assertEqual(after_rejection[field], before[field])
             result = self.request("POST", f"{artwork_url}/direct-fit", json={})
             self.assertEqual(result.status_code, 200, result.text)
             after = result.json()
             self.assertEqual(after["render_mode"], "direct")
-            self.assertEqual(after["composition_check"]["status"], "passed")
+            self.assertEqual(after["composition_check"]["status"], "manual")
             self.assertNotEqual(after["print_preview_version"], before["print_preview_version"])
             self.assertNotEqual(after["preview_renderer_version"], before["preview_renderer_version"])
             self.assertTrue(all(scene["ready"] for scene in after["previews"]))
             self.assertEqual(self.request("GET", artwork_url).json()["previews"], after["previews"])
         generate.assert_not_called()
+        segment.assert_not_called()
         self.assertEqual(image_path.read_bytes(), original)
+
+    def test_legacy_artwork_remains_unchanged_when_direct_format_is_incompatible(self):
+        folder = web_server.PROJECT_DIR / "legacy-ratio"
+        folder.mkdir(parents=True)
+        image_path = folder / "artwork.png"
+        Image.new("RGB", (64, 96), "red").save(image_path)
+        artwork = web_server.Artwork("legacy-ratio", "Existing", "", "", "", "", "细腻纹理", [], "满版", "now", str(image_path))
+        web_server._save_artwork(artwork)
+        metadata_path = folder / "artwork.json"
+        original = (image_path.read_bytes(), metadata_path.read_bytes())
+        with (
+            patch.object(web_server, "generate_image") as generate,
+            patch("workbench_core.segment_customer_subject", side_effect=AssertionError("unexpected subject detection")) as segment,
+            patch.object(web_server, "render_scene") as render,
+        ):
+            result = self.request("POST", "/api/artworks/legacy-ratio/direct-fit", json={})
+        self.assertEqual(result.status_code, 422, result.text)
+        self.assertIn("1:2", result.json()["detail"])
+        self.assertEqual((image_path.read_bytes(), metadata_path.read_bytes()), original)
+        generate.assert_not_called()
+        segment.assert_not_called()
+        render.assert_not_called()
 
     def test_delete_artwork_removes_saved_files_and_clears_only_draft_selection(self):
         folder = self.save_artwork_fixture("remove-me")

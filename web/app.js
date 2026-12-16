@@ -21,6 +21,7 @@ const state = {
 const $ = (id) => document.getElementById(id);
 const unsupportedDirectModelMessage = "此模型暂不支持接近 1:2 的直接生图。请选择 Seedream v5 Pro 或 Hy Image 3.5。";
 const printAreaGuidance = $("print-area-guidance").textContent;
+const manualPrintAreaGuidance = "打开「显示打印区与参考线」，对照紫色打印区和摄像头位置人工核对主体。黄色线标出内侧余量，边界按厂家参考图估算。";
 const transformFields = ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"];
 
 async function api(path, options = {}) {
@@ -445,11 +446,11 @@ function isDirectArtwork(artwork) {
 }
 
 function compositionBlocksDelivery(artwork) {
-  return isDirectArtwork(artwork) && artwork.composition_check?.status !== "passed";
+  return isDirectArtwork(artwork) && !["manual", "passed"].includes(artwork.composition_check?.status);
 }
 
 function compositionIssue(artwork) {
-  return artwork.composition_check?.message || "主体构图尚未通过检查。";
+  return artwork.composition_check?.message || "原图暂无法用于整幅直出。";
 }
 
 function canConvertArtwork(artwork) {
@@ -536,7 +537,7 @@ function renderSelectedArtwork() {
   $("show-template").disabled = blocked;
   const guidance = $("print-area-guidance");
   guidance.classList.toggle("error", blocked);
-  guidance.textContent = blocked ? `${compositionIssue(artwork)} 原图已保存，暂停合成与导出。` : printAreaGuidance;
+  guidance.textContent = blocked ? `${compositionIssue(artwork)} 原图已保存。` : direct ? manualPrintAreaGuidance : printAreaGuidance;
   if (hasArtwork) {
     $("print-art").src = printArtworkUrl(artwork);
     $("selected-title").textContent = artwork.title || "未命名作品";
@@ -573,9 +574,10 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
       || await api(`/api/artworks/${encodeURIComponent(artworkId)}`);
     const expectedVersion = artwork.expected_preview_renderer_version ?? state.template?.renderer_version;
     if (!retrievalOnly() && !compositionBlocksDelivery(artwork) && artwork.preview_renderer_version !== expectedVersion) {
-      setMessage("design-message", "正在用新的主体安全规则更新这张作品的画布和 8 张预览，不会重新调用模型…");
+      setMessage("design-message", "正在用已保存的图案更新画布和 8 张预览…");
       artwork = await api(`/api/artworks/${encodeURIComponent(artworkId)}/previews`, { method: "POST", body: "{}" });
       state.artworks = state.artworks.map((item) => item.artwork_id === artwork.artwork_id ? artwork : item);
+      setMessage("design-message", "");
     }
     if (state.deletingArtworkIds.has(artworkId) || state.deletedArtworkIds.has(artworkId)) return false;
     state.selectedArtwork = artwork;
@@ -602,7 +604,7 @@ async function useSavedOriginalForDirectFit() {
   if (!canConvertArtwork(artwork) || state.convertingArtworkId) return;
   state.convertingArtworkId = artwork.artwork_id;
   $("use-direct-fit").disabled = true;
-  setMessage("direct-fit-message", "正在检查原图的比例和主体范围…");
+  setMessage("direct-fit-message", "正在检查原图画幅并合成预览…");
   try {
     const converted = await api(`/api/artworks/${encodeURIComponent(artwork.artwork_id)}/direct-fit`, { method: "POST" });
     if (state.deletedArtworkIds.has(artwork.artwork_id)) return;
@@ -614,7 +616,7 @@ async function useSavedOriginalForDirectFit() {
       renderSelectedArtwork();
     }
     fillDeliverySelect();
-    showToast("原图通过构图检查，已更新直接合成预览。");
+    showToast("已用原图更新直接合成预览。");
   } catch (error) {
     if (state.selectedArtwork?.artwork_id === artwork.artwork_id) {
       setMessage("direct-fit-message", error.message, "error");
@@ -710,7 +712,7 @@ function generationStatusLabel(job) {
     rendering_previews: "\u751f\u6210\u5370\u5237\u7a3f\u4e0e\u573a\u666f\u56fe",
   };
   if (job.job_type === "customer_image") return stages[job.stage] || "\u6765\u56fe\u5904\u7406\u4e2d";
-  if (job.stage === "checking_composition") return "检查主体构图";
+  if (job.stage === "checking_composition") return "检查原图画幅";
   if (job.stage === "rendering_previews") return "\u5408\u6210\u573a\u666f";
   return "\u6b63\u5728\u751f\u56fe";
 }
@@ -718,27 +720,32 @@ function generationStatusLabel(job) {
 function renderGenerationJobs() {
   const container = $("generation-jobs");
   const jobs = [...state.generationJobs].sort((left, right) => right.created_at.localeCompare(left.created_at));
-  const savedArtworkIds = new Set(state.artworks.map((artwork) => artwork.artwork_id));
+  const savedArtworks = new Map(state.artworks.map((artwork) => [artwork.artwork_id, artwork]));
   container.classList.toggle("hidden", jobs.length === 0);
   container.innerHTML = jobs.map((job) => {
     const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
     const terminal = ["succeeded", "failed", "cancelled"].includes(job.status);
-    const message = job.message || (job.status === "failed" ? "\u4efb\u52a1\u5931\u8d25\u3002" : "\u7b49\u5f85\u5904\u7406\u2026");
     const customer = job.job_type === "customer_image";
+    const artwork = savedArtworks.get(job.artwork_id);
+    const recovered = !customer && job.status === "failed" && artwork?.composition_check?.status === "manual" &&
+      /^(检测到主体超出紫色打印区|暂时无法确认主体)/.test(job.message || "");
+    const message = recovered ? "打开作品即可合成场景，并按参考线人工核对主体。" :
+      job.message || (job.status === "failed" ? "\u4efb\u52a1\u5931\u8d25\u3002" : "\u7b49\u5f85\u5904\u7406\u2026");
+    const status = recovered ? "原图可用" : generationStatusLabel(job);
     const budget = Number(job.budget_rmb ?? 2);
     const spent = Number(job.spent_rmb || 0);
     const costLabel = customer ? `<div class="job-cost">\u4fee\u6574 ${Number(job.attempt || 0)} \u8f6e \u00b7 \u00a5${spent.toFixed(2)} / \u00a5${budget.toFixed(2)}</div>` : "";
     const validation = customer && job.validation && Object.keys(job.validation).length
       ? `<div class="job-cost">\u5b89\u5168\u533a\u5916\u4e3b\u4f53 ${((Number(job.validation.outside_safe_ratio) || 0) * 100).toFixed(2)}% \u00b7 \u5c3a\u5bf8${job.validation.within_size_cap ? "\u901a\u8fc7" : "\u672a\u901a\u8fc7"}</div>`
       : "";
-    const openArtwork = terminal && savedArtworkIds.has(job.artwork_id)
+    const openArtwork = terminal && artwork
       ? `<button class="button-secondary small-button" data-open-generated-artwork="${escapeHtml(job.artwork_id)}">\u6253\u5f00\u4f5c\u54c1</button>`
       : "";
     const openRecord = customer && job.intake_id
       ? `<a class="job-record-link" href="/api/customer-images/${encodeURIComponent(job.intake_id)}" target="_blank" rel="noopener">查看处理记录</a>`
       : "";
-    return `<article class="job-box generation-job ${job.status === "failed" ? "job-failed" : ""}">
-      <div class="job-top"><strong class="job-title">${escapeHtml(job.title || "\u56fe\u7247\u751f\u6210\u4efb\u52a1")}</strong><span class="job-status">${generationStatusLabel(job)}${!terminal ? ` \u00b7 ${progress}%` : ""}</span></div>
+    return `<article class="job-box generation-job ${job.status === "failed" && !recovered ? "job-failed" : ""}">
+      <div class="job-top"><strong class="job-title">${escapeHtml(job.title || "\u56fe\u7247\u751f\u6210\u4efb\u52a1")}</strong><span class="job-status">${status}${!terminal ? ` \u00b7 ${progress}%` : ""}</span></div>
       <div class="job-detail">${escapeHtml(message)}</div>
       ${costLabel}${validation}
       <div class="progress-track"><i style="width:${progress}%"></i></div>
@@ -769,7 +776,7 @@ async function applyGenerationUpdate(job) {
   }
   if (previous?.status !== "failed" && job.status === "failed" && job.artwork_id && job.job_type !== "customer_image") {
     await loadArtworks();
-    showToast("原图已保存到作品列表，请查看构图检查结果。");
+    showToast("原图已保存到作品列表，请打开作品查看处理结果。");
   }
   if ((!previous || previous.status !== "failed") && job.status === "failed" && job.job_type === "customer_image") {
     setMessage("customer-image-message", `\u6765\u56fe\u5904\u7406\u5931\u8d25\uff0c\u539f\u56fe\u4e0e\u68c0\u67e5\u8bb0\u5f55\u5df2\u4fdd\u7559\u3002${job.message || ""}`, "error");
@@ -942,9 +949,11 @@ function fillDeliverySelect() {
 function updateDeliveryAvailability() {
   const artwork = state.artworks.find((item) => item.artwork_id === $("delivery-artwork").value);
   const blocked = compositionBlocksDelivery(artwork);
+  const manualReview = isDirectArtwork(artwork) && !blocked;
   const message = $("delivery-composition-message");
-  message.textContent = blocked ? compositionIssue(artwork) : "";
-  message.classList.toggle("hidden", !blocked);
+  message.textContent = blocked ? compositionIssue(artwork) : manualReview ? "可在印刷画布上打开参考线，人工核对主体位置。" : "";
+  message.classList.toggle("error", blocked);
+  message.classList.toggle("hidden", !blocked && !manualReview);
   $("export-button").disabled = blocked || state.exporting;
 }
 

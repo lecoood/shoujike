@@ -10,10 +10,10 @@ from unittest.mock import patch
 import app
 from workbench_core import (
     _make_background_plate,
+    check_direct_artwork_format,
     fit_without_cropping,
     segment_customer_subject,
     validate_customer_image,
-    validate_direct_artwork,
 )
 
 
@@ -68,29 +68,20 @@ class PrintWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "600"):
             build(description + "车")
 
-    def test_direct_composition_validates_all_subjects_against_real_template(self):
+    def test_direct_format_check_leaves_composition_to_manual_review(self):
         image = Image.new("RGB", (160, 320), (36, 62, 90))
-        mask = Image.new("L", image.size, 0)
-        draw = ImageDraw.Draw(mask)
-        draw.rectangle((45, 175, 72, 221), fill=255)
-        draw.rectangle((90, 162, 117, 222), fill=255)
-        with patch("workbench_core.segment_customer_subject", side_effect=lambda source: (mask, mask.getbbox(), 0.05)):
-            self.assertEqual(validate_direct_artwork(image)["status"], "passed")
-            # A related object inside the purple reference beside the camera still must avoid the top reserve.
-            draw.rectangle((109, 40, 120, 48), fill=255)
-            details = validate_direct_artwork(image)
-            self.assertEqual(details["status"], "out_of_bounds")
-            self.assertGreater(details["outside_print_ratio"], 0)
-
-        mask = Image.new("L", image.size, 0)
-        ImageDraw.Draw(mask).rectangle((5, 175, 59, 220), fill=255)
-        with patch("workbench_core.segment_customer_subject", return_value=(mask, mask.getbbox(), 0.05)):
-            self.assertEqual(validate_direct_artwork(image)["status"], "out_of_bounds")
-
+        ImageDraw.Draw(image).rectangle((0, 0, 59, 110), fill="red")
+        translucent = image.convert("RGBA")
+        translucent.putpixel((0, 0), (0, 0, 0, 100))
         with patch("workbench_core.segment_customer_subject", side_effect=RuntimeError("unavailable")) as segment:
-            self.assertEqual(validate_direct_artwork(Image.new("RGB", (160, 240)))["status"], "incompatible")
-            segment.assert_not_called()
-            self.assertEqual(validate_direct_artwork(image)["status"], "unverified")
+            self.assertEqual(check_direct_artwork_format(image)["status"], "manual")
+            self.assertEqual(check_direct_artwork_format(Image.new("RGBA", image.size, "red"))["status"], "manual")
+            for unsupported in (Image.new("RGB", (160, 240)), translucent):
+                with self.subTest(size=unsupported.size, mode=unsupported.mode):
+                    details = check_direct_artwork_format(unsupported)
+                    self.assertEqual(details["status"], "incompatible")
+                    self.assertTrue(details["message"])
+        segment.assert_not_called()
 
     def test_direct_canvases_preserve_original_edges_without_legacy_adaptation(self):
         source = Image.new("RGBA", (150, 300), (24, 47, 89, 255))

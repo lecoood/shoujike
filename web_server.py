@@ -66,6 +66,7 @@ from workbench_core import (
     RENDERER_VERSION,
     build_image_prompt,
     build_template_overlay,
+    check_direct_artwork_format,
     compose_customer_subject,
     ensure_scenes,
     fit_print_canvas,
@@ -75,11 +76,11 @@ from workbench_core import (
     load_json,
     model_profile_from_data,
     render_scene,
+    resolve_direct_artwork_review,
     safe_name,
     save_json,
     segment_customer_subject,
     validate_customer_image,
-    validate_direct_artwork,
 )
 from model_providers import edit_image, probe_image_edit_endpoint
 
@@ -532,6 +533,8 @@ def _load_artwork(artwork_id: str) -> Artwork:
     if image_path.parent != folder.resolve() or not image_path.is_file():
         raise HTTPException(status_code=404, detail="作品图案文件不存在。")
     artwork.image_path = str(image_path)
+    if artwork.render_mode == "direct":
+        artwork.composition_check = resolve_direct_artwork_review(artwork)
     return artwork
 
 
@@ -566,12 +569,12 @@ def _write_preview_renderer_version(artwork_id: str, render_mode: str = "legacy"
 
 
 def _direct_artwork_is_blocked(artwork: Artwork) -> bool:
-    return artwork.render_mode == "direct" and artwork.composition_check.get("status") != "passed"
+    return artwork.render_mode == "direct" and artwork.composition_check.get("status") != "manual"
 
 
-def _require_composition_pass(artwork: Artwork) -> None:
+def _require_direct_artwork_format(artwork: Artwork) -> None:
     if _direct_artwork_is_blocked(artwork):
-        raise ValueError(artwork.composition_check.get("message") or "原图尚未通过紫色打印区检查。")
+        raise ValueError(artwork.composition_check.get("message") or "原图格式暂不支持整幅直出。")
 
 
 def _public_artwork(artwork: Artwork) -> dict[str, Any]:
@@ -667,7 +670,7 @@ def _ensure_artwork_previews_current(artwork: Artwork, force: bool = False) -> l
 
 
 def _ensure_artwork_previews_unlocked(artwork: Artwork, force: bool = False) -> list[Path]:
-    _require_composition_pass(artwork)
+    _require_direct_artwork_format(artwork)
     preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
     preview_paths = [preview_dir / f"scene_{index:02d}.png" for index in range(1, 9)]
     previews_are_current = (
@@ -695,6 +698,8 @@ def _all_artworks() -> list[Artwork]:
         try:
             artwork = Artwork(**data)
             if Path(artwork.image_path).is_file():
+                if artwork.render_mode == "direct":
+                    artwork.composition_check = resolve_direct_artwork_review(artwork)
                 artworks.append(artwork)
         except (TypeError, OSError):
             continue
@@ -716,7 +721,7 @@ def _render_artwork_scene(artwork: Artwork, index: int) -> Path:
 
 
 def _render_artwork_scene_unlocked(artwork: Artwork, index: int) -> Path:
-    _require_composition_pass(artwork)
+    _require_direct_artwork_format(artwork)
     scenes = ensure_scenes()
     calibrations = load_calibrations()
     if len(scenes) != 8 or len(calibrations) != 8:
@@ -965,13 +970,10 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
             created_at=datetime.now().isoformat(timespec="seconds"),
             image_path=str(image_path),
             render_mode="direct",
-            composition_check={"status": "pending", "message": "原图已保存，正在检查主体位置。"},
+            composition_check=check_direct_artwork_format(image),
         )
-        _update_job(job_id, stage="checking_composition", progress=5, artwork_id=artwork_id,
-                    message=artwork.composition_check["message"])
+        _update_job(job_id, artwork_id=artwork_id)
         with _print_preview_lock(artwork_id):
-            _save_artwork(artwork)
-            artwork.composition_check = validate_direct_artwork(image)
             _save_artwork(artwork)
         if _direct_artwork_is_blocked(artwork):
             _update_job(
@@ -1883,8 +1885,10 @@ def artwork_image(artwork_id: str):
 @app.get("/api/artworks/{artwork_id}/print-preview.png")
 def print_preview(artwork_id: str, overlay: bool = False):
     artwork = _load_artwork(artwork_id)
-    if _direct_artwork_is_blocked(artwork):
-        raise HTTPException(status_code=422, detail=artwork.composition_check.get("message") or "原图尚未通过紫色打印区检查。")
+    try:
+        _require_direct_artwork_format(artwork)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     version = _print_preview_version(artwork)
     preview_path = _ensure_print_preview(artwork, version, overlay)
     return FileResponse(
@@ -1963,7 +1967,7 @@ def direct_fit_artwork(artwork_id: str):
         try:
             if artwork.render_mode != "direct" or _direct_artwork_is_blocked(artwork):
                 with Image.open(artwork.image_path) as source:
-                    artwork.composition_check = validate_direct_artwork(source)
+                    artwork.composition_check = check_direct_artwork_format(source)
                 artwork.render_mode = "direct"
             _ensure_artwork_previews_unlocked(artwork)
         except (OSError, ValueError) as exc:
@@ -2076,7 +2080,7 @@ def preview_image(artwork_id: str, index: int):
 
 
 def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
-    _require_composition_pass(artwork)
+    _require_direct_artwork_format(artwork)
     if artwork.source_type == "customer_upload" and artwork.validation_status != "passed":
         raise ValueError("客户来图未通过黄色安全区校验，禁止导出生产文件。")
     with Image.open(artwork.image_path) as source:
