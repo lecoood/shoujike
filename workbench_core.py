@@ -40,16 +40,17 @@ DIRECT_ASPECT_TOLERANCE = 0.02
 TEMPLATE_REFERENCE = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
 PRINTABLE_AREA_MASK = APP_ROOT / "assets" / "templates" / "printable_area_1132x2264.png"
 SUBJECT_SAFE_AREA_MASK = APP_ROOT / "assets" / "templates" / "subject_safe_area_1132x2264.png"
-# Must be supplied from the manufacturer's measured die-line, not estimated from a screenshot.
-CAMERA_EXCLUSION_MASK = APP_ROOT / "assets" / "templates" / "camera_exclusion_area_1132x2264.png"
+# Reference-derived geometry; production remains blocked until vendor dimensions are confirmed.
+CAMERA_EXCLUSION_MASK = APP_ROOT / "assets" / "templates" / "camera_exclusion_area_1132x2264.json"
 CUSTOMER_IMAGE_BUDGET_RMB = 2.0
 AUTO_PALETTE_GUIDANCE = (
     "遵循指定颜色；未指定时按主体、风格和氛围自动配色，区分背景、主体与点缀，保持适合手机壳印花的层次。"
 )
 CAMERA_SAFE_COMPOSITION_GUIDANCE = (
-    "参考画布 1132 × 2264 px（1:2）。主体完整留在黄色安全框内，宽≤画布70%、高≤35%，中心位于画布高度60%–75%；"
-    "避开镜头孔、壳边和圆角。顶部35%仅放背景、纹理和非关键装饰。背景铺满边缘，不裁主体。"
-    "即使指定大特写或上方构图，仍须遵守主体尺寸和黄色安全框。"
+    "参考画布 1132 × 2264 px（1:2），整张可打印区域均可自由构图，顶部不设固定禁区。"
+    "Logo、文字、人物、汽车和装饰均可出现在顶部；仅避开左上角整个黄色圆角矩形摄像头模组避让区。"
+    "所有关键图案须位于实际打印区内，不得进入摄像头模组黄色外框及其内部区域。"
+    "背景可自然铺满画布；不要把摄像头避让区画进最终图案，也不要自行改变其位置或尺寸。"
 )
 DIRECT_COMPOSITION_GUIDANCE = (
     f"按 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、比例 1:2 的纵向参考画布构图。"
@@ -516,32 +517,63 @@ def validate_customer_image(
     safe_mask_path: Path = SUBJECT_SAFE_AREA_MASK,
     outside_tolerance: float = 0.003,
 ) -> tuple[bool, dict[str, Any], Image.Image]:
+    """Validate uploads against printable area and the camera-module keep-out.
+
+    safe_mask_path remains in the signature for compatibility; the former
+    central subject-only safe box no longer imposes a top or size restriction.
+    """
     image = fit_without_cropping(
         ImageOps.exif_transpose(image).convert("RGBA"),
         (COMPOSITION_WIDTH, COMPOSITION_HEIGHT),
     )
     subject_mask, bounds, confidence = segment_customer_subject(image)
-    subject = np.asarray(subject_mask) > 127
-    with Image.open(safe_mask_path) as safe_image:
-        safe = np.asarray(
-            safe_image.convert("L").resize((COMPOSITION_WIDTH, COMPOSITION_HEIGHT), Image.Resampling.NEAREST)
-        ) > 0
+    subject = np.asarray(subject_mask.convert("L")) >= 128
     total = int(np.count_nonzero(subject))
-    outside = int(np.count_nonzero(subject & ~safe))
-    outside_ratio = outside / max(total, 1)
-    left, top, right, bottom = bounds
-    within_size_cap = (
-        right - left <= round(COMPOSITION_WIDTH * 0.70)
-        and bottom - top <= round(COMPOSITION_HEIGHT * 0.35)
-    )
-    result = {
-        "subject_bounds": [left, top, right, bottom],
+    if not total:
+        return False, {
+            "subject_bounds": list(bounds),
+            "subject_coverage": confidence,
+            "verification_status": "unverified",
+            "reason": "未识别到有效主体",
+        }, subject_mask
+    try:
+        with Image.open(PRINTABLE_AREA_MASK) as printable_image:
+            printable = np.asarray(
+                printable_image.convert("L").resize(
+                    (COMPOSITION_WIDTH, COMPOSITION_HEIGHT),
+                    Image.Resampling.NEAREST,
+                )
+            ) >= 128
+        camera_image, camera_geometry = load_camera_exclusion_mask(
+            (COMPOSITION_WIDTH, COMPOSITION_HEIGHT),
+            CAMERA_EXCLUSION_MASK,
+            require_vendor_confirmation=True,
+        )
+        camera = np.asarray(camera_image.convert("L")) >= 128
+    except (OSError, ValueError, KeyError, TypeError):
+        return False, {
+            "subject_bounds": list(bounds),
+            "subject_coverage": confidence,
+            "verification_status": "unverified",
+            "reason": "厂家打印区或摄像头避让模板缺失/未确认，暂停合成与导出",
+        }, subject_mask
+    outside = int(np.count_nonzero(subject & ~printable))
+    camera_overlap = int(np.count_nonzero(subject & camera))
+    outside_ratio = outside / total
+    camera_ratio = camera_overlap / total
+    passed = outside_ratio <= outside_tolerance and camera_overlap == 0
+    details = {
+        "subject_bounds": list(bounds),
         "subject_coverage": confidence,
         "outside_safe_ratio": outside_ratio,
-        "within_size_cap": within_size_cap,
+        "outside_print_pixels": outside,
+        "camera_overlap_ratio": camera_ratio,
+        "camera_overlap_pixels": camera_overlap,
+        "camera_geometry_status": camera_geometry.get("measurement_status"),
+        "within_size_cap": True,
+        "verification_status": "verified" if passed else "failed",
     }
-    return outside_ratio <= outside_tolerance and within_size_cap, result, subject_mask
-
+    return passed, details, subject_mask
 
 def customer_subject_is_safe(
     image: Image.Image,
@@ -560,6 +592,40 @@ def _can_fit_directly(size: tuple[int, int]) -> bool:
         abs(aspect / target_aspect - 1) <= DIRECT_ASPECT_TOLERANCE
         for target_aspect in (PRINT_WIDTH / PRINT_HEIGHT, MOCKUP_WIDTH / MOCKUP_HEIGHT)
     )
+
+
+def load_camera_exclusion_mask(
+    size: tuple[int, int] = (COMPOSITION_WIDTH, COMPOSITION_HEIGHT),
+    mask_path: Path = CAMERA_EXCLUSION_MASK,
+    require_vendor_confirmation: bool = True,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Rasterize the rounded-rectangle camera keep-out from its JSON template."""
+    with mask_path.open("r", encoding="utf-8") as handle:
+        geometry = json.load(handle)
+    if geometry.get("shape") != "rounded_rectangle":
+        raise ValueError("Unsupported camera exclusion geometry")
+    if require_vendor_confirmation and not geometry.get("production_ready", False):
+        raise ValueError("Camera exclusion geometry has not been vendor-confirmed")
+    canvas_width, canvas_height = geometry.get("canvas_size_px", [])
+    left, top, right, bottom = geometry.get("bounds_px", [])
+    radius = geometry.get("radius_px")
+    if (canvas_width, canvas_height) != (COMPOSITION_WIDTH, COMPOSITION_HEIGHT):
+        raise ValueError("Camera exclusion geometry canvas size is invalid")
+    if not all(isinstance(value, (int, float)) for value in (left, top, right, bottom, radius)):
+        raise ValueError("Camera exclusion geometry coordinates are invalid")
+    if not (0 <= left < right <= canvas_width and 0 <= top < bottom <= canvas_height):
+        raise ValueError("Camera exclusion geometry is outside the canvas")
+    if not (0 <= radius <= min(right - left, bottom - top) / 2):
+        raise ValueError("Camera exclusion corner radius is invalid")
+    base = Image.new("L", (canvas_width, canvas_height), 0)
+    ImageDraw.Draw(base).rounded_rectangle(
+        (int(left), int(top), int(right), int(bottom)),
+        radius=int(radius),
+        fill=255,
+    )
+    if base.size != size:
+        base = base.resize(size, Image.Resampling.NEAREST)
+    return base, geometry
 
 
 def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
@@ -587,18 +653,15 @@ def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
                 template_mask.convert("L").resize(source.size, Image.Resampling.NEAREST)
             ) >= 128
 
-        # No estimated camera coordinates and no blanket top strip are accepted.
-        # The measured manufacturer mask is mandatory; fail closed if it is absent.
-        if not CAMERA_EXCLUSION_MASK.is_file():
-            raise FileNotFoundError(
-                f"Manufacturer camera exclusion mask is missing: {CAMERA_EXCLUSION_MASK}"
-            )
-        with Image.open(CAMERA_EXCLUSION_MASK) as camera_image:
-            camera_exclusion = np.asarray(
-                camera_image.convert("L").resize(source.size, Image.Resampling.NEAREST)
-            ) >= 128
+        # Entire yellow rounded rectangle (outer frame + inner camera module) is excluded.
+        # Estimated reference geometry is preview-only; production validation fails closed
+        # until the vendor confirms the die-line dimensions.
+        camera_image, camera_geometry = load_camera_exclusion_mask(
+            source.size, CAMERA_EXCLUSION_MASK, require_vendor_confirmation=True
+        )
+        camera_exclusion = np.asarray(camera_image.convert("L")) >= 128
         if camera_exclusion.shape != subject.shape:
-            raise ValueError("Camera exclusion mask dimensions do not match artwork")
+            raise ValueError("Camera exclusion geometry dimensions do not match artwork")
     except Exception:
         logging.getLogger(__name__).exception("Could not verify direct-print composition.")
         return {
@@ -627,6 +690,7 @@ def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
         "camera_overlap_ratio": camera_count / subject_pixels,
         "outside_print_pixels": outside_count,
         "camera_overlap_pixels": camera_count,
+        "camera_geometry_status": camera_geometry.get("measurement_status"),
     }
 
 def build_template_overlay() -> Image.Image:
@@ -663,12 +727,15 @@ def build_template_overlay() -> Image.Image:
     # Draw the measured camera exclusion shape when the manufacturer mask is available.
     # Do not draw a misleading full-width 35% camera boundary.
     if CAMERA_EXCLUSION_MASK.is_file():
-        with Image.open(CAMERA_EXCLUSION_MASK) as camera_image:
-            camera_pixels = np.asarray(
-                camera_image.convert("L").resize(
-                    (PRINT_WIDTH, PRINT_HEIGHT), Image.Resampling.NEAREST
-                )
+        try:
+            camera_image, _ = load_camera_exclusion_mask(
+                (PRINT_WIDTH, PRINT_HEIGHT),
+                CAMERA_EXCLUSION_MASK,
+                require_vendor_confirmation=False,
             )
+            camera_pixels = np.asarray(camera_image.convert("L"))
+        except (OSError, ValueError, KeyError, TypeError):
+            camera_pixels = np.zeros((PRINT_HEIGHT, PRINT_WIDTH), dtype=np.uint8)
         camera_contours, _ = cv2.findContours(
             (camera_pixels >= 128).astype(np.uint8),
             cv2.RETR_EXTERNAL,
