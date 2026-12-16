@@ -714,17 +714,11 @@ def build_template_overlay() -> Image.Image:
     overlay.alpha_composite(tint)
     overlay.alpha_composite(line_art)
 
-    with Image.open(SUBJECT_SAFE_AREA_MASK) as source_mask:
-        safe_mask = source_mask.convert("L").resize((PRINT_WIDTH, PRINT_HEIGHT), Image.Resampling.NEAREST)
-    safe_pixels = np.asarray(safe_mask)
-    contours, _ = cv2.findContours((safe_pixels > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # Draw only the actual camera-module keep-out. The former central subject-safe
+    # outline is intentionally omitted because it incorrectly constrained top artwork.
     draw = ImageDraw.Draw(overlay)
-    for contour in contours:
-        points = [tuple(map(int, point)) for point in contour.reshape(-1, 2)]
-        if len(points) > 2:
-            draw.line(points + [points[0]], fill=(255, 190, 0, 230), width=3)
 
-    # Draw the measured camera exclusion shape when the manufacturer mask is available.
+    # Draw the camera exclusion shape when its reference geometry is available.
     # Do not draw a misleading full-width 35% camera boundary.
     if CAMERA_EXCLUSION_MASK.is_file():
         try:
