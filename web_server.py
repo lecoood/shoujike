@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
+import logging
 import os
 import random
 import re
@@ -42,7 +43,9 @@ from accounts import AccountStore, BEIJING, email_address, money, now, status as
 
 from model_providers import (
     PROVIDER_OPTIONS,
+    ProviderConnectTimeout,
     ProviderConcurrencyLimit,
+    ProviderSubmissionUnconfirmed,
     direct_generation_size,
     format_api_error,
     generate_image,
@@ -96,6 +99,7 @@ JOBS_LOCK = threading.Lock()
 MAX_GENERATION_WORKERS = 5
 MAX_REFERENCE_GENERATION_SLOTS = 5
 REFERENCE_MAX_PROVIDER_RETRIES = 10
+REFERENCE_CONNECT_RETRY_DELAYS = (5, 15)
 GENERATION_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_GENERATION_WORKERS,
     thread_name_prefix="imprint-generation",
@@ -167,6 +171,14 @@ async def lifespan(app):
     if account_mode():
         accounts().initialize()
     monitor = asyncio.create_task(_monitor_expiry()) if account_mode() else None
+    provider_logger = logging.getLogger("model_providers")
+    service_logger = logging.getLogger("uvicorn")
+    handlers = [handler for handler in service_logger.handlers if handler not in provider_logger.handlers]
+    previous_log_level = provider_logger.level
+    if handlers:
+        for handler in handlers:
+            provider_logger.addHandler(handler)
+        provider_logger.setLevel(service_logger.getEffectiveLevel())
     try:
         yield
     finally:
@@ -174,6 +186,10 @@ async def lifespan(app):
             monitor.cancel()
             with suppress(asyncio.CancelledError):
                 await monitor
+        if handlers:
+            for handler in handlers:
+                provider_logger.removeHandler(handler)
+            provider_logger.setLevel(previous_log_level)
 
 
 app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -1108,6 +1124,7 @@ def _provider_retry_delay(attempt: int, retry_after: float | None) -> float:
 
 def _generate_for_job(job_id, body, profile, api_key, reference_image):
     retry_count = 0
+    connect_retry_count = 0
     while True:
         estimate = _start_charge(job_id, 1, profile)
         actual = None
@@ -1124,6 +1141,20 @@ def _generate_for_job(job_id, body, profile, api_key, reference_image):
                 profile.provider_type, profile.base_url, profile.model, api_key, body["enriched_prompt"],
                 output_size=body["output_size"], **options,
             )
+        except ProviderConnectTimeout:
+            if ACCOUNT.get():
+                accounts().restore_rejected_charge(job_id, 1)
+            if reference_image is None or connect_retry_count >= len(REFERENCE_CONNECT_RETRY_DELAYS):
+                _update_job(job_id, failure_code="provider_connect_timeout")
+                raise
+            delay = REFERENCE_CONNECT_RETRY_DELAYS[connect_retry_count] + random.uniform(0, 2)
+            connect_retry_count += 1
+            _update_job(
+                job_id, stage="waiting_provider_connection", connect_retry_count=connect_retry_count,
+                message=f"连接图像模型超时，正在等待第 {connect_retry_count} 次自动重试。",
+            )
+            time.sleep(delay)
+            _update_job(job_id, stage="generating", message="正在重新连接图像模型。")
         except ProviderConcurrencyLimit as exc:
             if ACCOUNT.get():
                 accounts().restore_rejected_charge(job_id, 1)
@@ -1139,8 +1170,14 @@ def _generate_for_job(job_id, body, profile, api_key, reference_image):
             )
             time.sleep(_provider_retry_delay(retry_count, exc.retry_after))
             _update_job(job_id, stage="generating", message="正在重新请求模型。")
+        except ProviderSubmissionUnconfirmed:
+            _settle_charge(job_id, 1, actual, estimate, failed=True)
+            _update_job(job_id, failure_code="provider_submission_unconfirmed")
+            raise
         except Exception:
             _settle_charge(job_id, 1, actual, estimate, failed=True)
+            if reference_image is not None:
+                _update_job(job_id, failure_code="generation_failed")
             raise
         else:
             _settle_charge(job_id, 1, actual, estimate)

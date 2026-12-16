@@ -198,11 +198,12 @@ function referenceImageUrl(record) {
 }
 
 function referenceJob(record) {
-  if (record.job) return record.job;
   if (!record.jobId || !record.jobStatus) return null;
   return {
     job_id: record.jobId, status: record.jobStatus, stage: record.jobStage,
     reference_name: record.name, message: record.message || "",
+    failure_code: record.jobFailureCode, artwork_id: record.jobArtworkId,
+    retryable_provider_limit: record.jobProviderLimited,
   };
 }
 
@@ -268,6 +269,7 @@ async function removeReferenceImages(matches) {
   } finally {
     state.editingReferenceQueue = false;
     renderReferenceImages();
+    renderGenerationJobs();
   }
 }
 
@@ -283,7 +285,7 @@ function renderReferenceImages() {
       : "";
     return `<li class="reference-row" data-reference-id="${id}">
       ${preview}<div class="reference-info">${name}<span class="reference-status"></span></div>
-      <div class="reference-row-actions"><button type="button" class="button-secondary small-button hidden" data-reference-retry-limit>重新生成</button><button type="button" class="button-danger small-button" data-reference-remove="${id}" aria-label="移除 ${name}">移除</button></div>
+      <div class="reference-row-actions"><button type="button" class="button-secondary small-button hidden" data-reference-retry>重新生成</button><button type="button" class="button-danger small-button" data-reference-remove="${id}" aria-label="移除 ${name}">移除</button></div>
     </li>`;
   }).join("");
   list.querySelectorAll("img").forEach((image) => {
@@ -322,9 +324,11 @@ function renderReferenceProgress() {
     const status = row.querySelector(".reference-status");
     const failed = reference.status === "invalid" || ["failed", "cancelled"].includes(job?.status);
     const waiting = job?.stage === "waiting_provider_capacity" && job.status === "running";
-    const canRetry = reference.status === "accepted" && Boolean(reference.url) && providerLimitedReference(job);
-    row.querySelector("[data-reference-retry-limit]").classList.toggle("hidden", !canRetry || retrievalOnly());
-    row.querySelector("[data-reference-retry-limit]").disabled = state.editingReferenceQueue;
+    const retryable = retryableReference(job);
+    const retryButton = row.querySelector("[data-reference-retry]");
+    retryButton.classList.toggle("hidden", !retryable || !hasRetrySource(reference) || retrievalOnly());
+    retryButton.disabled = state.editingReferenceQueue || Boolean(reference.retrySubmissionId);
+    retryButton.textContent = reference.retrySubmissionId ? "已安排重试" : "重新生成";
     row.querySelector("[data-reference-remove]").disabled =
       reference.submissionId === state.uploadingReferenceId || state.editingReferenceQueue;
     status.classList.toggle("error", failed);
@@ -336,8 +340,12 @@ function renderReferenceProgress() {
     else counts.pending += 1;
     if (job) {
       const progress = job.status === "running" && !waiting ? ` · ${Math.max(0, Math.min(100, Number(job.progress) || 0))}%` : "";
-      const detail = waiting ? providerCapacityMessage : failed ? job.message : "";
-      status.textContent = `${generationStatusLabel(job)}${progress}${detail ? ` · ${detail}` : ""}`;
+      const missingSource = retryable && !hasRetrySource(reference) && !retrievalOnly();
+      const detail = [];
+      if (waiting) detail.push(providerCapacityMessage);
+      else if ((failed || job.stage === "waiting_provider_connection") && job.message) detail.push(job.message);
+      if (missingSource) detail.push("如需再次生成，请重新添加这张参考图。");
+      status.textContent = [`${generationStatusLabel(job)}${progress}`, ...detail].join(" · ");
     } else {
       const labels = { ready: "待提交", waiting: "等待空位", uploading: "上传中", accepted: "已接收", unknown: "待核对提交记录" };
       status.textContent = reference.message || labels[reference.status] || "";
@@ -990,12 +998,31 @@ function providerLimitedReference(job) {
   );
 }
 
+function unconfirmedReference(job) {
+  return job?.status === "failed" && !job.artwork_id && Boolean(job.reference_name) && (
+    job.failure_code === "provider_submission_unconfirmed" ||
+    (!job.failure_code && /\bTimeoutError\(['"]The write operation timed out['"]\)/i.test(job.message || ""))
+  );
+}
+
+function retryableReference(job) {
+  return unconfirmedReference(job) || providerLimitedReference(job) || (
+    job?.status === "failed" && !job.artwork_id && Boolean(job.reference_name) &&
+    job.failure_code === "provider_connect_timeout"
+  );
+}
+
+function hasRetrySource(reference) {
+  return reference.status === "accepted" && Boolean(reference.options?.profile_id && (reference.file || reference.artworkId));
+}
+
 function generationStatusLabel(job) {
   if (job.status === "cancelled") return "已取消";
   if (job.status === "queued") return "\u6392\u961f\u4e2d";
   if (job.status === "succeeded") return "\u5df2\u5b8c\u6210";
   if (job.status === "failed" && job.artwork_id && job.job_type !== "customer_image") return "原图已保存";
   if (providerLimitedReference(job)) return "模型并发已满";
+  if (unconfirmedReference(job)) return "模型接收未确认";
   if (job.status === "failed") return "\u5931\u8d25";
   const stages = {
     segmenting: "\u8bc6\u522b\u4e3b\u4f53",
@@ -1005,6 +1032,7 @@ function generationStatusLabel(job) {
   };
   if (job.job_type === "customer_image") return stages[job.stage] || "\u6765\u56fe\u5904\u7406\u4e2d";
   if (job.stage === "waiting_provider_capacity") return "等待模型空位";
+  if (job.stage === "waiting_provider_connection") return "等待自动重试";
   if (job.stage === "checking_composition") return "检查原图画幅";
   if (job.stage === "rendering_previews") return "\u5408\u6210\u573a\u666f";
   return "\u6b63\u5728\u751f\u56fe";
@@ -1014,7 +1042,7 @@ function renderGenerationJobs() {
   const container = $("generation-jobs");
   const jobs = [...state.generationJobs].sort((left, right) => right.created_at.localeCompare(left.created_at));
   const savedArtworks = new Map(state.artworks.map((artwork) => [artwork.artwork_id, artwork]));
-  const localReferenceJobs = new Set(state.referenceImages.filter((reference) => reference.url).map((reference) => reference.jobId));
+  const localReferenceJobs = new Set(state.referenceImages.filter(hasRetrySource).map((reference) => reference.jobId));
   container.classList.toggle("hidden", jobs.length === 0);
   container.innerHTML = jobs.map((job) => {
     const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
@@ -1040,7 +1068,7 @@ function renderGenerationJobs() {
     const openRecord = customer && job.intake_id
       ? `<a class="job-record-link" href="/api/customer-images/${encodeURIComponent(job.intake_id)}" target="_blank" rel="noopener">查看处理记录</a>`
       : "";
-    const retryHint = providerLimitedReference(job) && !retrievalOnly() && !localReferenceJobs.has(job.job_id)
+    const retryHint = state.referenceQueueReady && retryableReference(job) && !retrievalOnly() && !localReferenceJobs.has(job.job_id)
       ? '<div class="job-detail">如需再次生成，请重新添加这张参考图。</div>'
       : "";
     return `<article class="job-box generation-job ${job.status === "failed" && !recovered ? "job-failed" : ""}">
@@ -1066,6 +1094,20 @@ function upsertGenerationJob(job) {
   return previous;
 }
 
+function syncReferenceJobs(jobs) {
+  if (!state.referenceQueueReady) return;
+  const references = new Map(state.referenceImages.filter((item) => item.jobId).map((item) => [item.jobId, item]));
+  const changed = jobs.filter((job) => {
+    const reference = references.get(job.job_id);
+    if (!reference) return false;
+    const fields = referenceQueue.jobFields(job);
+    if (Object.entries(fields).every(([key, value]) => reference[key] === value)) return false;
+    Object.assign(reference, fields);
+    return true;
+  });
+  if (changed.length) referenceQueue.rememberJobs(referenceScope(), changed).catch(() => {});
+}
+
 async function applyGenerationUpdates(jobs) {
   const artworkJobs = [];
   for (const job of jobs) {
@@ -1078,21 +1120,7 @@ async function applyGenerationUpdates(jobs) {
       setMessage("customer-image-message", `来图处理失败，原图与检查记录已保留。${job.message || ""}`, "error");
     }
   }
-  if (state.referenceQueueReady) {
-    const references = new Map(state.referenceImages.filter((item) => item.jobId).map((item) => [item.jobId, item]));
-    const changed = jobs.filter((job) => {
-      const reference = references.get(job.job_id);
-      if (!reference || reference.job?.status === job.status && reference.job?.stage === job.stage) return false;
-      reference.job = job;
-      reference.jobStatus = job.status;
-      reference.jobStage = job.stage;
-      reference.message = job.message || "";
-      return true;
-    });
-    if (changed.length) {
-      referenceQueue.rememberJobs(referenceScope(), changed).catch(() => {});
-    }
-  }
+  syncReferenceJobs(jobs);
   renderGenerationJobs();
   renderReferenceProgress();
   if (artworkJobs.length) {
@@ -1262,8 +1290,8 @@ async function updateClaimedReference(reference, keepLease = false) {
 
 async function settleReferenceReceipt(reference, job) {
   const recorded = {
-    ...reference, status: "accepted", message: job.message || "", jobId: job.job_id,
-    jobStatus: job.status || "queued", jobStage: job.stage || "queued", job,
+    ...reference, status: "accepted", jobId: job.job_id,
+    ...referenceQueue.jobFields({ status: "queued", stage: "queued", ...job }),
   };
   await updateClaimedReference(recorded);
   acceptReferenceJob(recorded, job);
@@ -1299,9 +1327,10 @@ async function dispatchClaimedReference(reference, checkedCapacity) {
       referenceQueueMessage("生图槽位已满，有空位后自动补交。");
       return 1200;
     }
-    if (error.detail?.code === "invalid_reference_file" || [413, 415].includes(error.status) ||
-        (error.status === 404 && !reference.file)) {
-      await updateClaimedReference({ ...reference, status: "invalid", message: error.message });
+    const missingSource = error.status === 404 && !reference.file;
+    if (error.detail?.code === "invalid_reference_file" || [413, 415].includes(error.status) || missingSource) {
+      const message = missingSource ? `${error.message} 请重新添加这张参考图。` : error.message;
+      await updateClaimedReference({ ...reference, status: "invalid", message });
       return;
     }
     if ([400, 401, 403, 404, 422, 429].includes(error.status)) {
@@ -1348,7 +1377,9 @@ async function pumpReferenceQueue() {
       const local = state.referenceImages[index];
       return record.submissionId !== local.submissionId || record.status !== local.status ||
         record.jobId !== local.jobId || record.message !== local.message ||
-        record.jobStatus !== local.jobStatus || record.jobStage !== local.jobStage;
+        record.jobStatus !== local.jobStatus || record.jobStage !== local.jobStage ||
+        record.jobFailureCode !== local.jobFailureCode || record.jobArtworkId !== local.jobArtworkId ||
+        record.jobProviderLimited !== local.jobProviderLimited || record.retrySubmissionId !== local.retrySubmissionId;
     })) updateReferenceImages(records);
     if (!state.runningReferenceQueue) return;
     const first = records.find(scheduledReference);
@@ -1391,29 +1422,41 @@ function continueReferenceQueue() {
   scheduleReferencePump();
 }
 
-async function submitReferenceBatch(references, { retryProviderLimit = false } = {}) {
+async function submitReferenceBatch(references) {
   if (!references.length || !state.referenceQueueReady || state.editingReferenceQueue || retrievalOnly()) return;
-  const body = (retryProviderLimit && references[0].options) || generationOptions(true);
+  const body = generationOptions(true);
   if (!body) return;
   state.editingReferenceQueue = true;
   renderReferenceControls();
   try {
-    if (retryProviderLimit) {
-      const [reference] = references;
-      const job = state.generationJobs.find((item) => item.job_id === reference.jobId) || referenceJob(reference);
-      if (reference.status !== "accepted" || !reference.url || !providerLimitedReference(job)) return;
-      await referenceQueue.save(referenceScope(), {
-        submissionId: referenceSubmissionId(), status: "waiting", options: body,
-        file: reference.file, artworkId: reference.artworkId, name: reference.name,
-      });
-    } else {
-      await referenceQueue.schedule(referenceScope(), references.map((reference) => reference.submissionId), body);
-    }
+    await referenceQueue.schedule(referenceScope(), references.map((reference) => reference.submissionId), body);
     await loadReferenceQueue();
     saveDraft();
     continueReferenceQueue();
   } catch (error) {
     referenceQueueMessage(`启动批量生成失败。${error.message}`);
+  } finally {
+    state.editingReferenceQueue = false;
+    renderReferenceProgress();
+  }
+}
+
+async function retryReference(reference) {
+  if (!state.referenceQueueReady || state.editingReferenceQueue || retrievalOnly() || reference.retrySubmissionId) return;
+  const job = state.generationJobs.find((item) => item.job_id === reference.jobId) || referenceJob(reference);
+  if (!retryableReference(job) || !hasRetrySource(reference)) return;
+  if (unconfirmedReference(job) && !window.confirm(`重新生成「${reference.name}」？\n\n模型可能已接收上一次请求。重新生成会创建一条新任务，可能再次计费。`)) return;
+  state.editingReferenceQueue = true;
+  renderReferenceProgress();
+  try {
+    const result = await referenceQueue.scheduleRetry(referenceScope(), reference.submissionId, job.job_id, referenceSubmissionId());
+    await loadReferenceQueue();
+    renderGenerationJobs();
+    if (result === "created") continueReferenceQueue();
+    else if (result === "scheduled") referenceQueueMessage("这张参考图已安排重试。若仍在等待，可点击「继续提交」。");
+    else referenceQueueMessage("原参考图已移除，请重新添加这张图片。");
+  } catch (error) {
+    referenceQueueMessage(`安排重试失败。${error.message}`);
   } finally {
     state.editingReferenceQueue = false;
     renderReferenceProgress();
@@ -1609,6 +1652,7 @@ async function initialize() {
         for (const job of jobs) {
           if (!state.generationJobs.some((item) => item.job_id === job.job_id)) upsertGenerationJob(job);
         }
+        syncReferenceJobs(state.generationJobs);
         renderGenerationJobs();
         renderReferenceProgress();
         if (state.generationJobs.some((job) => ["queued", "running"].includes(job.status))) startGenerationPolling();
@@ -1657,12 +1701,14 @@ async function initializeReferenceQueue() {
   try {
     await loadReferenceQueue();
     state.referenceQueueReady = true;
+    syncReferenceJobs(state.generationJobs);
+    renderGenerationJobs();
     if (state.referenceImages.some((reference) => ["queued", "running"].includes(reference.jobStatus))) startGenerationPolling();
     if (state.referenceImages.some(scheduledReference)) referenceQueueMessage("待提交图片已恢复，点击「继续提交」即可补位。");
   } catch (error) {
     referenceQueueMessage("浏览器队列不可用。请允许本站存储数据后刷新。");
   } finally {
-    renderReferenceControls();
+    renderReferenceProgress();
   }
 }
 
@@ -1711,8 +1757,8 @@ $("reference-list").addEventListener("click", async (event) => {
     return;
   } else if (button.hasAttribute("data-reference-remove")) {
     await removeReferenceImages((item) => item === reference);
-  } else if (button.hasAttribute("data-reference-retry-limit")) {
-    await submitReferenceBatch([reference], { retryProviderLimit: true });
+  } else if (button.hasAttribute("data-reference-retry")) {
+    await retryReference(reference);
   }
 });
 document.addEventListener("paste", pasteReferenceImage);

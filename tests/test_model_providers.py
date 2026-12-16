@@ -1,7 +1,8 @@
 import base64
 import io
+import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from PIL import Image
 
@@ -18,6 +19,12 @@ class FakeResponse:
         self.content = content
         self.ok = 200 <= status_code < 400
         self.reason = "test response"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
 
     def json(self):
         if self.payload is None:
@@ -73,6 +80,7 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(body["response_format"], "url")
         self.assertEqual(body["size"], "2K")
         self.assertNotIn("images", body)
+        self.assertEqual(post.call_args.kwargs["timeout"], (15, 180))
 
     def test_seedream_recognizes_only_explicit_concurrency_rejections(self):
         model = "seedream-image-v5.0-pro"
@@ -86,7 +94,7 @@ class ProviderAdapterTests(unittest.TestCase):
                     status_code=429,
                     headers={"Retry-After": "12"},
                 )
-                with patch.object(providers.requests, "post", return_value=response) as post:
+                with patch.object(providers.requests, "post", return_value=response) as post, self.assertLogs(providers.__name__, "WARNING") as logs:
                     with self.assertRaises(error_type) as caught:
                         providers.generate_image(
                             "tokenhub_seedream", providers.TOKENHUB_BASE_URL, model, "key", "prompt",
@@ -96,13 +104,17 @@ class ProviderAdapterTests(unittest.TestCase):
                 self.assertIn("req-capacity", str(caught.exception))
                 if isinstance(caught.exception, providers.ProviderConcurrencyLimit):
                     self.assertEqual(caught.exception.retry_after, 12)
+                self.assertIn("phase=http_response request_id=req-capacity", logs.output[0])
                 post.assert_called_once()
 
     def test_seedream_sends_a_single_reference_to_the_full_frame_generation_endpoint(self):
         model = "seedream-image-v5.0-pro"
         reference = tiny_png()
-        response = FakeResponse({"data": [{"b64_json": base64.b64encode(reference).decode("ascii")}]})
-        with patch.object(providers.requests, "post", return_value=response) as post:
+        response = FakeResponse(
+            {"data": [{"b64_json": base64.b64encode(reference).decode("ascii")}]},
+            headers={"x-request-id": "reference-result-1"},
+        )
+        with patch.object(providers.requests, "post", return_value=response) as post, self.assertLogs(providers.__name__, "INFO") as logs:
             image = providers.generate_image(
                 "tokenhub_seedream", "https://tokenhub.tencentmaas.com/v1", model,
                 "test-key", "还原平面印花", output_size="1504x3008", reference_image=reference,
@@ -110,7 +122,11 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(image.size, (2, 2))
         self.assertEqual(post.call_count, 1)
         self.assertEqual(post.call_args.args[0], "https://tokenhub.tencentmaas.com/v1/wand/si-image/generation")
-        body = post.call_args.kwargs["json"]
+        submitted = post.call_args.kwargs
+        self.assertEqual(submitted["timeout"], (60, 180))
+        self.assertTrue(submitted["stream"])
+        self.assertIs(submitted["allow_redirects"], False)
+        body = json.loads(submitted["data"])
         self.assertEqual(body["prompt"], "还原平面印花")
         self.assertEqual(body["size"], "1504x3008")
         self.assertEqual(len(body["images"]), 1)
@@ -118,6 +134,78 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(prefix, "data:image/png;base64")
         self.assertEqual(base64.b64decode(encoded, validate=True), reference)
         self.assertNotIn("sequential_image_generation", body)
+        self.assertIn(f"body_bytes={len(submitted['data'])} elapsed_seconds=", logs.output[0])
+        self.assertIn("phase=response_received request_id=reference-result-1", logs.output[0])
+        for sensitive in ("test-key", "还原平面印花", encoded):
+            self.assertNotIn(sensitive, logs.output[0])
+
+    def test_seedream_reference_classifies_only_a_connect_timeout_as_unsent(self):
+        errors = providers.requests.exceptions
+        for failure, error_type, phase in (
+            (errors.ConnectTimeout("private connection detail"), providers.ProviderConnectTimeout, "connect"),
+            (errors.ConnectionError("Connection aborted", TimeoutError("The write operation timed out")), providers.ProviderSubmissionUnconfirmed, "send"),
+            (errors.ReadTimeout("private connection detail"), providers.ProviderSubmissionUnconfirmed, "response"),
+            (errors.ConnectionError("private connection detail"), providers.ProviderSubmissionUnconfirmed, "connection"),
+            (errors.ChunkedEncodingError("private connection detail"), providers.ProviderSubmissionUnconfirmed, "response"),
+        ):
+            with self.subTest(failure=type(failure)), patch.object(providers.requests, "post", side_effect=failure) as post, self.assertLogs(providers.__name__, "WARNING") as logs:
+                with self.assertRaises(error_type) as caught:
+                    providers.generate_image(
+                        "tokenhub_seedream", providers.TOKENHUB_BASE_URL, "seedream-image-v5.0-pro",
+                        "test-key", "private prompt", reference_image=tiny_png(),
+                    )
+                self.assertEqual(caught.exception.phase, phase)
+                self.assertIn(f"phase={phase} request_id=-", logs.output[0])
+                for sensitive in ("test-key", "private prompt", "private connection detail"):
+                    self.assertNotIn(sensitive, logs.output[0])
+                    self.assertNotIn(sensitive, str(caught.exception))
+                post.assert_called_once()
+
+    def test_seedream_reference_keeps_the_request_id_when_the_response_body_breaks(self):
+        response = FakeResponse(headers={"x-request-id": "partial-response-17"})
+        failure = providers.requests.exceptions.ConnectionError("Read timed out")
+        with (
+            patch.object(providers.requests, "post", return_value=response) as post,
+            patch.object(FakeResponse, "content", create=True, new_callable=PropertyMock) as content,
+            self.assertLogs(providers.__name__, "WARNING") as logs,
+        ):
+            content.side_effect = failure
+            with self.assertRaises(providers.ProviderSubmissionUnconfirmed) as caught:
+                providers.generate_image(
+                    "tokenhub_seedream", providers.TOKENHUB_BASE_URL, "seedream-image-v5.0-pro",
+                    "test-key", "prompt", reference_image=tiny_png(),
+                )
+        self.assertEqual(caught.exception.phase, "response")
+        self.assertIn("phase=response request_id=partial-response-17", logs.output[0])
+        post.assert_called_once()
+
+    def test_seedream_reference_rejects_a_redirect_without_resending_the_body(self):
+        response = FakeResponse(status_code=307, headers={"Location": "https://example.test/generate"})
+        with patch.object(providers.requests, "post", return_value=response) as post, self.assertLogs(providers.__name__, "WARNING"):
+            with self.assertRaisesRegex(ValueError, "HTTP 307 重定向") as caught:
+                providers.generate_image(
+                    "tokenhub_seedream", providers.TOKENHUB_BASE_URL, "seedream-image-v5.0-pro",
+                    "test-key", "prompt", reference_image=tiny_png(),
+                )
+        self.assertIs(type(caught.exception), ValueError)
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        post.assert_called_once()
+
+    def test_seedream_result_download_timeout_never_becomes_a_generation_retry(self):
+        url = "https://images.example.test/result.png"
+        response = FakeResponse({"data": [{"url": url}], "cost_rmb": 0.6})
+        failure = providers.requests.exceptions.ConnectTimeout("download timeout")
+        costs = []
+        with patch.object(providers.requests, "post", return_value=response) as post, patch.object(providers.requests, "get", side_effect=failure) as get:
+            with self.assertRaises(providers.requests.exceptions.ConnectTimeout) as caught:
+                providers.generate_image(
+                    "tokenhub_seedream", providers.TOKENHUB_BASE_URL, "seedream-image-v5.0-pro",
+                    "test-key", "prompt", reference_image=tiny_png(), report_cost=costs.append,
+                )
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(costs, [0.6])
+        post.assert_called_once()
+        get.assert_called_once_with(url, timeout=60)
 
     def test_reference_support_rejects_unverified_models_and_oversized_sources(self):
         model = "seedream-image-v5.0-pro"

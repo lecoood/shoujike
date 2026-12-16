@@ -11,14 +11,15 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import requests
 import uvicorn
 from PIL import Image, ImageDraw
 
+import model_providers
 import web_server
-from model_providers import ProviderConcurrencyLimit
+from model_providers import ProviderConcurrencyLimit, ProviderConnectTimeout, ProviderSubmissionUnconfirmed
 
 
 DIRECT_SUBJECT_REQUIREMENTS = (
@@ -1479,6 +1480,142 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(usage["daily_used"], 2)
         self.assertEqual(usage["reserved_rmb"], 0)
         self.assertEqual([charge["state"] for charge in usage["charges"]], ["unknown", "unknown"])
+
+    def test_reference_connect_retry_reuses_job_slot_and_charge_reservation(self):
+        store, account_id, cookies = self.shared_reference_account(budget=600_000)
+        waiting = threading.Event()
+        resume = threading.Event()
+        references = []
+
+        def wait_for_retry(_delay):
+            waiting.set()
+            if not resume.wait(10):
+                raise TimeoutError("Reference worker was not released")
+
+        def mocked_image(*_args, report_cost, reference_image, **_kwargs):
+            references.append(reference_image)
+            if len(references) == 1:
+                raise ProviderConnectTimeout()
+            report_cost(0.5)
+            return Image.new("RGB", (64, 128), "navy")
+
+        duration = Mock(wraps=time)
+        duration.sleep.side_effect = wait_for_retry
+        with (
+            patch.object(web_server, "time", duration),
+            patch.object(web_server, "generate_image", side_effect=mocked_image),
+            patch.object(web_server, "_render_artwork_scene"),
+        ):
+            job_id = self.submit_reference_fixture(cookies)
+            try:
+                self.assertTrue(waiting.wait(5))
+                active = self.request("GET", "/api/generations", cookies=cookies).json()
+                self.assertEqual([job["job_id"] for job in active], [job_id])
+                self.assertEqual(active[0]["stage"], "waiting_provider_connection")
+                self.assertEqual(active[0]["connect_retry_count"], 1)
+                slots = self.request("GET", "/api/generations/reference-slots", cookies=cookies)
+                self.assertEqual(slots.json(), {"limit": 5, "available": 4})
+                usage = store.member_usage(account_id)
+                self.assertEqual(usage["daily_used"], 1)
+                self.assertEqual(usage["spent_rmb"], 0)
+                self.assertEqual(usage["reserved_rmb"], 0.6)
+                self.assertEqual(
+                    [(row["job_id"], row["round"], row["state"]) for row in usage["charges"]],
+                    [(job_id, 1, "reserved")],
+                )
+            finally:
+                resume.set()
+                job = self.wait_for_generation(job_id, cookies=cookies)
+
+        self.assertEqual(job["status"], "succeeded", job)
+        self.assertEqual(job["job_id"], job_id)
+        self.assertTrue(job["artwork_id"])
+        self.assertEqual(len(references), 2)
+        self.assertTrue(references[0])
+        self.assertEqual(references[0], references[1])
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["daily_used"], 1)
+        self.assertEqual(usage["spent_rmb"], 0.5)
+        self.assertEqual(usage["reserved_rmb"], 0)
+        self.assertEqual([row["state"] for row in usage["charges"]], ["actual"])
+
+    def test_reference_connect_retry_exhaustion_releases_slot_and_reservation(self):
+        store, account_id, cookies = self.shared_reference_account()
+        duration = Mock(wraps=time)
+        duration.sleep.return_value = None
+        randomness = Mock()
+        randomness.uniform.return_value = 0
+        with (
+            patch.object(web_server, "time", duration),
+            patch.object(web_server, "random", randomness),
+            patch.object(web_server, "generate_image", side_effect=ProviderConnectTimeout()) as generate,
+            patch.object(web_server, "_render_artwork_scene") as render,
+        ):
+            job = self.wait_for_generation(self.submit_reference_fixture(cookies), cookies=cookies)
+
+        self.assertEqual(job["status"], "failed", job)
+        self.assertEqual(job["connect_retry_count"], 2)
+        self.assertEqual(job["failure_code"], "provider_connect_timeout")
+        self.assertFalse(job["artwork_id"])
+        self.assertEqual(generate.call_count, 3)
+        self.assertEqual(duration.sleep.call_args_list, [call(5), call(15)])
+        render.assert_not_called()
+        slots = self.request("GET", "/api/generations/reference-slots", cookies=cookies)
+        self.assertEqual(slots.json(), {"limit": 5, "available": 5})
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["daily_used"], 1)
+        self.assertEqual(usage["spent_rmb"], 0)
+        self.assertEqual(usage["reserved_rmb"], 0)
+        self.assertEqual([row["state"] for row in usage["charges"]], ["released"])
+
+    def test_reference_submission_unconfirmed_is_not_retried_and_retains_unknown_charge(self):
+        store, account_id, cookies = self.shared_reference_account()
+        for phase in ("send", "response", "connection"):
+            with (
+                self.subTest(phase=phase),
+                patch.object(web_server, "generate_image", side_effect=ProviderSubmissionUnconfirmed(phase=phase)) as generate,
+                patch.object(web_server, "_render_artwork_scene") as render,
+            ):
+                job = self.wait_for_generation(self.submit_reference_fixture(cookies), cookies=cookies)
+                self.assertEqual(job["status"], "failed", job)
+                self.assertEqual(job["failure_code"], "provider_submission_unconfirmed")
+                self.assertFalse(job["artwork_id"])
+                generate.assert_called_once()
+                render.assert_not_called()
+
+        slots = self.request("GET", "/api/generations/reference-slots", cookies=cookies)
+        self.assertEqual(slots.json(), {"limit": 5, "available": 5})
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["daily_used"], 3)
+        self.assertEqual(usage["reserved_rmb"], 0)
+        self.assertEqual([row["state"] for row in usage["charges"]], ["unknown"] * 3)
+
+    def test_reference_result_download_timeout_records_cost_without_resubmitting(self):
+        store, account_id, cookies = self.shared_reference_account()
+        url = "https://images.example.test/result.png"
+        provider = Mock(exceptions=requests.exceptions)
+        response = MagicMock(status_code=200, ok=True, headers={})
+        response.json.return_value = {"data": [{"url": url}], "cost_rmb": 0.5}
+        response.__enter__.return_value = response
+        provider.post.return_value = response
+        provider.get.side_effect = requests.ConnectTimeout("result download timeout")
+        with (
+            patch.object(model_providers, "requests", provider),
+            patch.object(web_server, "_render_artwork_scene") as render,
+        ):
+            job = self.wait_for_generation(self.submit_reference_fixture(cookies), cookies=cookies)
+
+        self.assertEqual(job["status"], "failed", job)
+        self.assertEqual(job["failure_code"], "generation_failed")
+        self.assertIn("result download timeout", job["message"])
+        provider.post.assert_called_once()
+        provider.get.assert_called_once_with(url, timeout=60)
+        render.assert_not_called()
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["daily_used"], 1)
+        self.assertEqual(usage["spent_rmb"], 0.5)
+        self.assertEqual(usage["reserved_rmb"], 0)
+        self.assertEqual([row["state"] for row in usage["charges"]], ["actual"])
 
     def test_reference_read_and_reuse_require_artwork_ownership(self):
         self.save_seedream_profile()

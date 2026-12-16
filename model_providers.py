@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
+import re
 import time
 from io import BytesIO
 from typing import Any
@@ -18,6 +20,7 @@ POLL_TIMEOUT_SECONDS = 300
 SEEDREAM_PROMPT_MAX_CHARS = 600
 # Base64 adds roughly one third to the PNG/JPEG size. TokenHub limits the full JSON body to 20 MB.
 SEEDREAM_REFERENCE_MAX_BYTES = 14_000_000
+_LOGGER = logging.getLogger(__name__)
 
 PROVIDER_OPTIONS = {
     "tokenhub_hy": {
@@ -215,6 +218,24 @@ class ProviderConcurrencyLimit(ValueError):
         self.retry_after = retry_after
 
 
+class ProviderConnectTimeout(ValueError):
+    phase = "connect"
+
+    def __init__(self, message: str = "连接 Seedream 超时，参考图请求未发出。"):
+        super().__init__(message)
+
+
+class ProviderSubmissionUnconfirmed(ValueError):
+    def __init__(
+        self,
+        message: str = "参考图请求可能已被 Seedream 接收，生成结果未确认。",
+        *,
+        phase: str = "connection",
+    ):
+        super().__init__(message)
+        self.phase = phase
+
+
 def _generation_response_error(response: requests.Response, model: str) -> ValueError:
     message = format_api_error(response)
     if response.status_code == 429 and model == PROVIDER_OPTIONS["tokenhub_seedream"]["model"]:
@@ -309,14 +330,91 @@ def _check_response(response: requests.Response) -> dict[str, Any]:
     return payload
 
 
+def _response_request_id(response: requests.Response, *, body_available: bool = True) -> str:
+    request_id = response.headers.get("x-request-id")
+    if not request_id and body_available:
+        try:
+            payload = response.json()
+        except ValueError:
+            return "-"
+        if isinstance(payload, dict):
+            request_id = payload.get("request_id")
+            detail = payload.get("error")
+            if not request_id and isinstance(detail, dict):
+                request_id = detail.get("request_id")
+    if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id):
+        return request_id
+    return "-"
+
+
+def _log_seedream_reference_post(
+    level: int, body_bytes: int, started_at: float, phase: str, request_id: str = "-"
+) -> None:
+    _LOGGER.log(
+        level, "Seedream reference POST body_bytes=%d elapsed_seconds=%.3f phase=%s request_id=%s",
+        body_bytes, time.monotonic() - started_at, phase, request_id,
+    )
+
+
+def _post_seedream_reference(
+    endpoint: str, headers: dict[str, str], payload: dict[str, Any]
+) -> requests.Response:
+    body = json.dumps(payload, allow_nan=False).encode("utf-8")
+    started_at = time.monotonic()
+    response = None
+    try:
+        # urllib3 uses the connect timeout while writing the request body.
+        with requests.post(
+            endpoint, headers=headers, data=body, timeout=(60, 180), stream=True, allow_redirects=False,
+        ) as response:
+            # Read the body here so a truncated response retains its request ID header.
+            _ = response.content
+    except (
+        requests.exceptions.Timeout,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ContentDecodingError,
+    ) as exc:
+        if response is None and isinstance(exc, requests.exceptions.ConnectTimeout):
+            _log_seedream_reference_post(logging.WARNING, len(body), started_at, "connect")
+            raise ProviderConnectTimeout() from None
+        detail = str(exc).casefold()
+        response_error = response is not None or isinstance(exc, (
+            requests.exceptions.ReadTimeout, requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError,
+        ))
+        if "write operation timed out" in detail:
+            phase, message = "send", "发送参考图超时，请求可能已被 Seedream 接收。"
+        elif response_error or "read timed out" in detail:
+            phase, message = "response", "接收 Seedream 响应失败，生成结果未确认。"
+        else:
+            phase, message = "connection", "参考图请求连接中断，生成结果未确认。"
+        request_id = _response_request_id(response, body_available=False) if response is not None else "-"
+        _log_seedream_reference_post(logging.WARNING, len(body), started_at, phase, request_id)
+        raise ProviderSubmissionUnconfirmed(message, phase=phase) from None
+    if 300 <= response.status_code < 400:
+        _log_seedream_reference_post(logging.WARNING, len(body), started_at, "redirect", _response_request_id(response))
+        raise ValueError(f"Seedream 返回 HTTP {response.status_code} 重定向，请检查模型 API 地址。")
+    _log_seedream_reference_post(
+        logging.INFO if response.ok else logging.WARNING, len(body), started_at,
+        "response_received" if response.ok else "http_response", _response_request_id(response),
+    )
+    return response
+
+
 def _submit_sync(
     endpoint: str,
     headers: dict[str, str],
     payload: dict[str, Any],
     stream: bool = False,
     report_cost=None,
+    *,
+    reference_request: bool = False,
 ) -> Image.Image:
-    response = requests.post(endpoint, headers=headers, json=payload, timeout=(15, 180), stream=stream)
+    if reference_request:
+        response = _post_seedream_reference(endpoint, headers, payload)
+    else:
+        response = requests.post(endpoint, headers=headers, json=payload, timeout=(15, 180), stream=stream)
     if not response.ok:
         raise _generation_response_error(response, payload["model"])
     if stream and "text/event-stream" in response.headers.get("content-type", "").lower():
@@ -412,7 +510,9 @@ def generate_image(
     if provider_type == "tokenhub_hy":
         return _submit_sync(endpoint, headers, payload, stream=True, report_cost=report_cost)
     if provider_type in {"tokenhub_seedream", "openai_images"}:
-        return _submit_sync(endpoint, headers, payload, report_cost=report_cost)
+        return _submit_sync(
+            endpoint, headers, payload, report_cost=report_cost, reference_request=reference_image is not None,
+        )
     response = requests.post(endpoint, headers=headers, json=payload, timeout=(15, 180))
     submitted = _check_response(response)
     _report_cost(submitted, report_cost)

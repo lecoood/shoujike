@@ -76,9 +76,11 @@ const referenceQueue = (() => {
   function storedRecord(scope, record, old) {
     // Keep only data used for recovery. Object URLs and UI state belong to the tab.
     const { submissionId, name, file, artworkId, options, status, message, jobId, jobStatus, jobStage } = record;
+    const { jobFailureCode, jobArtworkId, jobProviderLimited, retrySubmissionId } = record;
     return {
       ...(old ? { order: old.order } : {}),
       scope, submissionId, name, file, artworkId, options, status, message, jobId, jobStatus, jobStage,
+      jobFailureCode, jobArtworkId, jobProviderLimited, retrySubmissionId,
     };
   }
 
@@ -117,6 +119,21 @@ const referenceQueue = (() => {
           await result(items.put({ ...record, options, status: "waiting", message: "" }));
         }
       }
+    });
+  }
+
+  function scheduleRetry(scope, id, jobId, retryId) {
+    return transaction("readwrite", async (items) => {
+      const original = await getItem(items, scope, id);
+      if (original?.status !== "accepted" || original.jobId !== jobId ||
+          !original.options?.profile_id || !(original.file || original.artworkId)) return "missing";
+      if (original.retrySubmissionId) return "scheduled";
+      const { name, file, artworkId, options } = original;
+      await result(items.add(storedRecord(scope, {
+        submissionId: retryId, name, file, artworkId, options, status: "waiting",
+      })));
+      await result(items.put({ ...original, retrySubmissionId: retryId }));
+      return "created";
     });
   }
 
@@ -160,6 +177,14 @@ const referenceQueue = (() => {
     });
   }
 
+  function jobFields(job) {
+    return {
+      jobStatus: job.status, jobStage: job.stage, message: job.message || "",
+      jobFailureCode: job.failure_code, jobArtworkId: job.artwork_id,
+      jobProviderLimited: job.retryable_provider_limit,
+    };
+  }
+
   function rememberJobs(scope, jobs) {
     return transaction("readwrite", async (items) => {
       for (const job of jobs) {
@@ -167,15 +192,14 @@ const referenceQueue = (() => {
         const records = await result(items.index("job").getAll([scope, job.job_id]));
         for (const record of records) {
           if (record.status !== "accepted") continue;
-          if (record.jobStatus && !["queued", "running"].includes(record.jobStatus)) continue;
-          if (record.jobStatus === job.status && record.jobStage === job.stage && record.message === job.message) continue;
-          await result(items.put({
-            ...record, jobStatus: job.status, jobStage: job.stage, message: job.message || "",
-          }));
+          if (record.jobStatus && record.jobStatus !== job.status && !["queued", "running"].includes(record.jobStatus)) continue;
+          const fields = jobFields(job);
+          if (Object.entries(fields).every(([key, value]) => record[key] === value)) continue;
+          await result(items.put({ ...record, ...fields }));
         }
       }
     });
   }
 
-  return { load, saveMany, save: (scope, record) => saveMany(scope, [record]), remove, schedule, claim, renew, saveClaimed, release, rememberJobs };
+  return { load, saveMany, remove, schedule, scheduleRetry, claim, renew, saveClaimed, release, jobFields, rememberJobs };
 })();
