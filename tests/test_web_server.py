@@ -98,10 +98,10 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
-    def wait_for_generation(self, job_id):
+    def wait_for_generation(self, job_id, **request_options):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            response = self.request("GET", f"/api/generations/{job_id}")
+            response = self.request("GET", f"/api/generations/{job_id}", **request_options)
             self.assertEqual(response.status_code, 200, response.text)
             job = response.json()
             if job["status"] in {"succeeded", "failed"}:
@@ -851,6 +851,158 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertIn("1:2", response.json()["detail"])
             self.assertEqual(self.request("GET", "/api/generations").json(), [])
         generate.assert_not_called()
+
+    def test_reference_generation_saves_a_reusable_private_copy_and_exports_the_result(self):
+        settings = self.save_seedream_profile()
+        self.assertTrue(settings["profiles"][0]["reference_image_available"])
+        fields = {
+            "profile_id": "seedream-test",
+            "style": web_server.STYLE_OPTIONS[0],
+            "placement": "满版",
+        }
+        preview = self.request("POST", "/api/prompt-preview", json={**fields, "reference": True})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        prompt = preview.json()["prompt"]
+        self.assertIn("参考图", prompt)
+        self.assertIn("35%", prompt)
+        self.assertLessEqual(len(prompt), 600)
+
+        # TIFF also exercises the shared server-side decoder and PNG normalization.
+        original = Image.new("RGBA", (128, 96), (60, 80, 120, 180))
+        uploaded = io.BytesIO()
+        original.save(uploaded, format="TIFF")
+        generated = Image.new("RGB", (64, 128), "navy")
+        with (
+            patch.object(web_server, "generate_image", return_value=generated) as generate,
+            patch("workbench_core.segment_customer_subject", side_effect=AssertionError("unexpected subject detection")) as segment,
+        ):
+            response = self.request(
+                "POST", "/api/generations/reference", data=fields,
+                files={"file": ("flat-art.tif", uploaded.getvalue(), "image/tiff")},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            job = self.wait_for_generation(response.json()["job_id"])
+            self.assertEqual(job["status"], "succeeded", job)
+            self.assertFalse(job["preview_errors"], job)
+            generate.assert_called_once()
+            call = generate.call_args
+            self.assertEqual(call.args[4], prompt)
+            self.assertEqual(call.kwargs["output_size"], "1504x3008")
+            sent_image = call.kwargs["reference_image"]
+            with Image.open(io.BytesIO(sent_image)) as normalized:
+                self.assertEqual(normalized.format, "PNG")
+                self.assertEqual(normalized.size, original.size)
+                self.assertEqual(normalized.getpixel((0, 0)), original.getpixel((0, 0)))
+
+            artwork_id = job["artwork_id"]
+            artwork_url = f"/api/artworks/{artwork_id}"
+            artwork = self.request("GET", artwork_url).json()
+            self.assertEqual(artwork["prompt"], "")
+            self.assertEqual(artwork["reference_name"], "flat-art.tif")
+            self.assertEqual(artwork["composition_check"]["status"], "manual")
+            self.assertEqual(len(artwork["previews"]), 8)
+            self.assertTrue(all(scene["ready"] for scene in artwork["previews"]))
+            reference_url = artwork["reference_image_url"]
+            saved_image = self.request("GET", reference_url)
+            self.assertEqual(saved_image.status_code, 200)
+            self.assertEqual(saved_image.headers["Content-Type"], "image/png")
+            self.assertEqual(saved_image.content, sent_image)
+
+            export = self.request("POST", f"{artwork_url}/export", json={"product_id": "REFERENCE-001"})
+            self.assertEqual(export.status_code, 200, export.text)
+            package = self.request("GET", export.json()["download_url"])
+            with zipfile.ZipFile(io.BytesIO(package.content)) as archive:
+                self.assertEqual(sum(name.endswith(".jpg") for name in archive.namelist()), 8)
+                with Image.open(io.BytesIO(archive.read("REFERENCE-001/REFERENCE-001_print.tif"))) as print_image:
+                    self.assertEqual(print_image.size, (1618, 3289))
+                    self.assertEqual(print_image.info["dpi"], (500, 500))
+
+            description = "保留颜色，移除文字"
+            reused = self.request("POST", "/api/generations", json={
+                **fields, "prompt": description, "reference_artwork_id": artwork_id,
+            })
+            self.assertEqual(reused.status_code, 200, reused.text)
+            reused_job = self.wait_for_generation(reused.json()["job_id"])
+            self.assertEqual(reused_job["status"], "succeeded", reused_job)
+            self.assertEqual(generate.call_count, 2)
+            self.assertIn(description, generate.call_args.args[4])
+            self.assertEqual(generate.call_args.kwargs["reference_image"], sent_image)
+            segment.assert_not_called()
+
+        self.assertEqual(self.request("DELETE", artwork_url).status_code, 204)
+        self.assertEqual(self.request("GET", reference_url).status_code, 404)
+        second = self.request("GET", f"/api/artworks/{reused_job['artwork_id']}").json()
+        self.assertEqual(self.request("GET", second["reference_image_url"]).content, sent_image)
+
+    def test_invalid_reference_upload_and_unsupported_model_are_rejected_before_queuing(self):
+        self.save_seedream_profile()
+        fields = {"profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}
+        with patch.object(web_server, "_queue_job") as queue:
+            invalid = self.request("POST", "/api/generations/reference", data=fields,
+                                   files={"file": ("broken.png", b"invalid png", "image/png")})
+            self.assertTrue(400 <= invalid.status_code < 500, invalid.text)
+            self.assertTrue(invalid.json()["detail"])
+            settings = web_server.load_json(web_server.SETTINGS_PATH, {})
+            settings["profiles"][0].update(provider_type="tokenhub_hy", model="hy-image-v3.5-preview")
+            web_server.save_json(web_server.SETTINGS_PATH, settings)
+            profile = self.request("GET", "/api/models").json()["profiles"][0]
+            self.assertTrue(profile["direct_mode_available"])
+            self.assertFalse(profile["reference_image_available"])
+            image = io.BytesIO()
+            Image.new("RGB", (96, 96), "red").save(image, format="PNG")
+            unsupported = self.request("POST", "/api/generations/reference", data=fields,
+                                       files={"file": ("reference.png", image.getvalue(), "image/png")})
+            self.assertTrue(400 <= unsupported.status_code < 500, unsupported.text)
+            self.assertIn("参考图", unsupported.json()["detail"])
+            queue.assert_not_called()
+
+    def test_reference_read_and_reuse_require_artwork_ownership(self):
+        self.save_seedream_profile()
+        settings = web_server.load_json(web_server.SETTINGS_PATH, {})
+        settings["profiles"][0].update(estimated_cost_rmb=0.25, max_cost_rmb=0.6)
+        web_server.save_json(web_server.SETTINGS_PATH, settings)
+        store = web_server.accounts()
+        store.initialize()
+        password = "example-password-123"
+        for email in ("owner@example.test", "other@example.test"):
+            invite = store.invite(email, 7, None, "shared", 10, 1_000_000, ["seedream-test"], False)
+            store.redeem(invite, password, "activate")
+        headers = {"Origin": self.base_url}
+        owner = {web_server.SESSION_COOKIE: store.login("owner@example.test", password, "tests")}
+        other = {web_server.SESSION_COOKIE: store.login("other@example.test", password, "tests")}
+        fields = {"profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}
+        image = io.BytesIO()
+        Image.new("RGB", (96, 96), "green").save(image, format="PNG")
+
+        def mocked_image(*_args, report_cost, output_size, reference_image):
+            self.assertEqual(output_size, "1504x3008")
+            self.assertTrue(reference_image)
+            report_cost(0.5)
+            return Image.new("RGB", (64, 128), "navy")
+
+        with patch.object(web_server, "generate_image", side_effect=mocked_image) as generate:
+            queued = self.request("POST", "/api/generations/reference", headers=headers, cookies=owner,
+                                  data=fields, files={"file": ("reference.png", image.getvalue(), "image/png")})
+            self.assertEqual(queued.status_code, 200, queued.text)
+            job = self.wait_for_generation(queued.json()["job_id"], cookies=owner)
+            self.assertEqual(job["status"], "succeeded", job)
+            artwork_id = job["artwork_id"]
+            path = f"/api/artworks/{artwork_id}/reference.png"
+            self.assertEqual(self.request("GET", path).status_code, 401)
+            self.assertEqual(self.request("GET", path, cookies=other).status_code, 404)
+            private_image = self.request("GET", path, cookies=owner)
+            self.assertEqual(private_image.status_code, 200)
+            self.assertNotIn("public", private_image.headers.get("Cache-Control", ""))
+            reuse = self.request("POST", "/api/generations", headers=headers, cookies=other,
+                                 json={**fields, "reference_artwork_id": artwork_id})
+            self.assertEqual(reuse.status_code, 404, reuse.text)
+            generate.assert_called_once()
+
+        members = {member["email"]: member["id"] for member in store.members()}
+        usage = store.member_usage(members["owner@example.test"])
+        self.assertEqual(usage["spent_rmb"], 0.5)
+        self.assertEqual(usage["daily_used"], 1)
+        self.assertEqual(store.member_usage(members["other@example.test"])["daily_used"], 0)
 
     def test_direct_format_failures_preserve_original_without_scenes_or_retry(self):
         self.save_seedream_profile()

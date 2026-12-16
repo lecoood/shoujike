@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261216">
+  <link rel="stylesheet" href="/static/style.css?v=20261216.3">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
-  <script defer src="/static/app.js?v=20261216.2"></script>
+  <script defer src="/static/app.js?v=20261216.3"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -75,6 +75,17 @@
             <div class="panel-heading"><div><span class="step">01</span><h2>图案描述</h2></div><button class="text-button" id="preview-prompt">查看完整提示词</button></div>
             <label class="field-label" for="prompt">描述想要的印花元素、风格与构图</label>
             <textarea id="prompt" rows="7" placeholder="例如：东方天眼阶梯与几何星轨，呈现静谧华丽的气质，中心对称，精细线稿与织物纹理……"></textarea>
+            <div class="reference-image-card" id="reference-card">
+              <button class="button-secondary" id="choose-reference" type="button">添加参考图</button>
+              <input class="hidden" id="reference-file" type="file" accept="image/jpeg,image/png,image/webp,image/tiff,.jpg,.jpeg,.png,.webp,.tif,.tiff" aria-label="选择参考图">
+              <p class="reference-hint">支持平面图案和手机壳照片，选文件或按 Ctrl+V。添加图片后可留空描述。</p>
+              <div class="reference-selection hidden" id="reference-selection">
+                <img id="reference-thumbnail" alt="参考图预览">
+                <p id="reference-name"></p>
+                <button class="button-danger small-button" id="remove-reference" type="button">移除</button>
+              </div>
+              <p class="form-message hidden" id="reference-message" role="status"></p>
+            </div>
             <div class="field-row">
               <div class="field"><label for="style">绘画方式</label><select id="style"></select></div>
               <div class="field"><label for="placement">构图区域</label><select id="placement"></select></div>

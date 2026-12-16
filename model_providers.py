@@ -16,6 +16,8 @@ TOKENHUB_BASE_URL = "https://tokenhub.tencentmaas.com"
 POLL_INTERVAL_SECONDS = 3
 POLL_TIMEOUT_SECONDS = 300
 SEEDREAM_PROMPT_MAX_CHARS = 600
+# Base64 adds roughly one third to the PNG/JPEG size. TokenHub limits the full JSON body to 20 MB.
+SEEDREAM_REFERENCE_MAX_BYTES = 14_000_000
 
 PROVIDER_OPTIONS = {
     "tokenhub_hy": {
@@ -53,6 +55,10 @@ def direct_generation_size(provider_type: str, model: str) -> str | None:
     if provider_type == "tokenhub_hy" and model == PROVIDER_OPTIONS["tokenhub_hy"]["model"]:
         return "1618x3289"
     return None
+
+
+def supports_reference_image(provider_type: str, model: str) -> bool:
+    return provider_type == "tokenhub_seedream" and model.strip().lower() == PROVIDER_OPTIONS["tokenhub_seedream"]["model"]
 
 
 def infer_provider_type(model: str, base_url: str = "") -> str:
@@ -118,8 +124,15 @@ def provider_request_url(provider_type: str, base_url: str) -> str:
 
 
 def build_request_payload(
-    provider_type: str, model: str, prompt: str, *, output_size: str | None = None
+    provider_type: str,
+    model: str,
+    prompt: str,
+    *,
+    output_size: str | None = None,
+    reference_image: bytes | None = None,
 ) -> dict[str, Any]:
+    if reference_image is not None and not supports_reference_image(provider_type, model):
+        raise ValueError("此模型配置暂不支持参考图生图，请选择 Seedream v5 Pro。")
     if output_size is not None and output_size != direct_generation_size(provider_type, model):
         raise ValueError("当前模型未验证支持要求的整幅直出尺寸。")
     if provider_type == "tokenhub_seedream" and len(prompt) > SEEDREAM_PROMPT_MAX_CHARS:
@@ -135,13 +148,25 @@ def build_request_payload(
             "stream": True,
         }
     if provider_type == "tokenhub_seedream":
-        return {
+        payload: dict[str, Any] = {
             "model": model,
             "prompt": prompt,
             "size": output_size or "2K",
             "response_format": "url",
             "watermark": False,
         }
+        if reference_image is not None:
+            if len(reference_image) > SEEDREAM_REFERENCE_MAX_BYTES:
+                raise ValueError("编码后的参考图会超出模型请求大小上限。")
+            if reference_image.startswith(b"\x89PNG\r\n\x1a\n"):
+                media_type = "image/png"
+            elif reference_image.startswith(b"\xff\xd8\xff"):
+                media_type = "image/jpeg"
+            else:
+                raise ValueError("参考图需要先转换为 PNG 或 JPEG。")
+            encoded = base64.b64encode(reference_image).decode("ascii")
+            payload["images"] = [f"data:{media_type};base64,{encoded}"]
+        return payload
     if provider_type == "tokenhub_wand":
         return {
             "model": model,
@@ -349,10 +374,13 @@ def generate_image(
     *,
     report_cost=None,
     output_size: str | None = None,
+    reference_image: bytes | None = None,
 ) -> Image.Image:
     endpoint = provider_request_url(provider_type, base_url)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = build_request_payload(provider_type, model, prompt, output_size=output_size)
+    payload = build_request_payload(
+        provider_type, model, prompt, output_size=output_size, reference_image=reference_image
+    )
     if provider_type == "tokenhub_hy":
         return _submit_sync(endpoint, headers, payload, stream=True, report_cost=report_cost)
     if provider_type in {"tokenhub_seedream", "openai_images"}:

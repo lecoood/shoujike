@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import stat
+import tempfile
 import threading
 import uuid
 import webbrowser
@@ -22,7 +23,7 @@ from dataclasses import asdict
 from datetime import datetime
 from functools import lru_cache, wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
 import keyring
@@ -43,6 +44,7 @@ from model_providers import (
     format_api_error,
     generate_image,
     model_catalog_url,
+    supports_reference_image,
 )
 from workbench_core import (
     APP_NAME,
@@ -171,6 +173,8 @@ API_KEYS_PATH = USER_DIR / "api_keys.json"
 API_KEYS_LOCK = threading.Lock()
 CUSTOMER_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 CUSTOMER_IMAGE_MAX_PIXELS = 30_000_000
+REFERENCE_IMAGE_MAX_ENCODED_BYTES = 12 * 1024 * 1024
+REFERENCE_IMAGE_MAX_EDGE = 2560
 CUSTOMER_IMAGE_FORMATS = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "TIFF": ".tif"}
 
 
@@ -415,6 +419,7 @@ def _profiles_public(settings: dict[str, Any]) -> list[dict[str, Any]]:
         profile["has_api_key"] = bool(_get_api_key(profile["profile_id"]))
         config = model_profile_from_data(item)
         profile["direct_mode_available"] = direct_generation_size(config.provider_type, config.model) is not None
+        profile["reference_image_available"] = supports_reference_image(config.provider_type, config.model)
         if _job_billing() == "shared":
             profile.pop("base_url", None)
             profile.pop("estimated_cost_rmb", None)
@@ -583,6 +588,8 @@ def _public_artwork(artwork: Artwork) -> dict[str, Any]:
     image_version = f"{image_stat.st_mtime_ns:x}-{image_stat.st_size:x}"
     cache_suffix = "&account=1" if ACCOUNT.get() else ""
     value["image_url"] = f"/api/artworks/{artwork.artwork_id}/image?v={image_version}{cache_suffix}"
+    if artwork.reference_name:
+        value["reference_image_url"] = f"/api/artworks/{artwork.artwork_id}/reference.png?v={image_version}{cache_suffix}"
     value["print_preview_version"] = _print_preview_version(artwork)
     value["preview_renderer_version"] = _read_preview_renderer_version(artwork.artwork_id, artwork.render_mode)
     value["expected_preview_renderer_version"] = _renderer_version(artwork.render_mode)
@@ -929,12 +936,18 @@ def _verify_job_active():
         accounts().check_job(ACCOUNT.get()["id"], _job_billing())
 
 
-def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, api_key: str) -> None:
+def _run_generation(
+    job_id: str, body: dict[str, Any], profile: ModelProfile, api_key: str, reference_file: BinaryIO | None = None,
+) -> None:
     _update_job(job_id, status="running", stage="generating", progress=2, message="正在调用图像模型。")
     prompt = body["prompt"].strip()
     style = body["style"]
     placement = body["placement"]
     try:
+        reference_image = None
+        if reference_file is not None:
+            with reference_file:
+                reference_image = reference_file.read()
         estimate = _start_charge(job_id, 1, profile)
         actual = None
         def record_cost(amount):
@@ -942,6 +955,8 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
             actual = amount
         try:
             options = {"report_cost": record_cost} if ACCOUNT.get() else {}
+            if reference_image is not None:
+                options["reference_image"] = reference_image
             image = generate_image(
                 profile.provider_type, profile.base_url, profile.model, api_key, body["enriched_prompt"],
                 output_size=body["output_size"], **options,
@@ -956,9 +971,12 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
         folder.mkdir(parents=True, exist_ok=True)
         image_path = folder / "artwork.png"
         image.save(image_path, format="PNG")
+        reference_name = body.get("reference_name", "")
+        if reference_image is not None:
+            (folder / "reference.png").write_bytes(reference_image)
         artwork = Artwork(
             artwork_id=artwork_id,
-            title=prompt[:36].replace("\n", " ") or "未命名作品",
+            title=body["title"],
             prompt=prompt,
             profile_id=profile.profile_id,
             model=profile.model,
@@ -971,6 +989,7 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
             image_path=str(image_path),
             render_mode="direct",
             composition_check=check_direct_artwork_format(image),
+            reference_name=reference_name,
         )
         _update_job(job_id, artwork_id=artwork_id)
         with _print_preview_lock(artwork_id):
@@ -1788,18 +1807,19 @@ def prompt_preview(body: dict[str, Any]):
     prompt = str(body.get("prompt", "")).strip()
     style = body.get("style")
     placement = body.get("placement")
-    if not prompt:
+    reference = body.get("reference") is True
+    if not prompt and not reference:
         raise HTTPException(status_code=400, detail="请先填写图案描述。")
     if style not in STYLE_OPTIONS or placement not in PLACEMENT_OPTIONS:
         raise HTTPException(status_code=400, detail="绘画方式或构图区域不受支持。")
     profile_id = str(body.get("profile_id", "")).strip()
     model = _profile(profile_id).model if profile_id else str(body.get("model", "")).strip()[:200]
-    return {"prompt": _direct_prompt(prompt, style, placement, model)}
+    return {"prompt": _direct_prompt(prompt, style, placement, model, reference=reference)}
 
 
-def _direct_prompt(prompt: str, style: str, placement: str, model: str) -> str:
+def _direct_prompt(prompt: str, style: str, placement: str, model: str, *, reference: bool = False) -> str:
     try:
-        return build_image_prompt(prompt, style, placement, model, direct=True)
+        return build_image_prompt(prompt, style, placement, model, direct=True, reference=reference)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1879,6 +1899,21 @@ def artwork_image(artwork_id: str):
         artwork.image_path,
         media_type="image/png",
         headers={"Cache-Control": IMAGE_CACHE_CONTROL},
+    )
+
+
+def _reference_image_path(artwork: Artwork) -> Path:
+    path = _artwork_folder(artwork.artwork_id) / "reference.png"
+    if not artwork.reference_name or path.is_symlink() or not path.is_file():
+        raise HTTPException(status_code=404, detail="作品的参考图不存在。")
+    return path
+
+
+@app.get("/api/artworks/{artwork_id}/reference.png")
+def artwork_reference_image(artwork_id: str):
+    return FileResponse(
+        _reference_image_path(_load_artwork(artwork_id)), media_type="image/png",
+        headers={"Cache-Control": "private, no-cache, must-revalidate"},
     )
 
 
@@ -1978,11 +2013,57 @@ def direct_fit_artwork(artwork_id: str):
 
 @app.post("/api/generations")
 def create_generation(body: dict[str, Any]):
+    reference_id = str(body.get("reference_artwork_id") or "").strip()
+    return _submit_generation(body, reference_id=reference_id)
+
+
+@app.post("/api/generations/reference")
+def create_reference_generation(
+    file: UploadFile = File(...), prompt: str = Form(""), profile_id: str = Form(...),
+    style: str = Form(...), placement: str = Form(...),
+):
+    body = {"prompt": prompt, "profile_id": profile_id, "style": style, "placement": placement}
+    return _submit_generation(body, upload=file)
+
+
+def _write_reference_png(upload: UploadFile, output: BinaryIO) -> None:
+    upload.file.seek(0, io.SEEK_END)
+    if upload.file.tell() > CUSTOMER_IMAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="参考图文件超过 20 MB 上限。")
+    upload.file.seek(0)
+    try:
+        with Image.open(upload.file) as source:
+            if source.format not in CUSTOMER_IMAGE_FORMATS:
+                raise HTTPException(status_code=415, detail="参考图支持 JPEG、PNG、WebP 和 TIFF。")
+            width, height = source.size
+            if min(width, height) <= 14 or width * height > CUSTOMER_IMAGE_MAX_PIXELS:
+                raise HTTPException(status_code=413, detail="参考图宽高须大于 14 px，总像素数最多 3000 万。")
+            if not 1 / 16 <= width / height <= 16:
+                raise HTTPException(status_code=422, detail="参考图宽高比须在 1:16 到 16:1 之间。")
+            normalized = _normalize_customer_image(source)
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(status_code=400, detail="无法读取参考图，请换一张图片。") from exc
+    if normalized.getchannel("A").getextrema() == (255, 255):
+        normalized = normalized.convert("RGB")
+    normalized.info.clear()
+    normalized.thumbnail((REFERENCE_IMAGE_MAX_EDGE, REFERENCE_IMAGE_MAX_EDGE), Image.Resampling.LANCZOS)
+    normalized.save(output, format="PNG")
+    if output.tell() > REFERENCE_IMAGE_MAX_ENCODED_BYTES:
+        output.seek(0)
+        output.truncate()
+        normalized.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        normalized.save(output, format="PNG")
+
+
+def _submit_generation(body: dict[str, Any], *, upload: UploadFile | None = None, reference_id: str = ""):
     prompt = str(body.get("prompt", "")).strip()
-    if not prompt:
+    reference = upload is not None or bool(reference_id)
+    if not prompt and not reference:
         raise HTTPException(status_code=400, detail="请填写图案提示词。")
     profile_id = str(body.get("profile_id", ""))
     profile = _profile(profile_id)
+    if reference and not supports_reference_image(profile.provider_type, profile.model):
+        raise HTTPException(status_code=422, detail="参考图生图需要选择 Seedream v5 Pro。")
     output_size = direct_generation_size(profile.provider_type, profile.model)
     if output_size is None:
         raise HTTPException(status_code=422, detail="当前模型尚未支持接近 1:2 的整幅直出尺寸，请选择 Seedream v5 Pro 或 Hy Image 3.5。")
@@ -1995,12 +2076,23 @@ def create_generation(body: dict[str, Any]):
         raise HTTPException(status_code=400, detail="绘画方式或构图区域不受支持。")
     clean_body = {
         "prompt": prompt, "style": style, "placement": placement,
-        "enriched_prompt": _direct_prompt(prompt, style, placement, profile.model), "output_size": output_size,
+        "enriched_prompt": _direct_prompt(prompt, style, placement, profile.model, reference=reference),
+        "output_size": output_size,
     }
+    reference_path = None
+    reference_name = ""
+    if upload is not None:
+        reference_name = (upload.filename or "参考图.png").replace("\\", "/").rsplit("/", 1)[-1][:180] or "参考图.png"
+    elif reference_id:
+        artwork = _load_artwork(reference_id)
+        reference_path = _reference_image_path(artwork)
+        reference_name = artwork.reference_name
+    clean_body["reference_name"] = reference_name
+    clean_body["title"] = prompt.replace("\n", " ")[:36] or Path(reference_name).stem[:36] or "未命名作品"
     job_id = uuid.uuid4().hex
     job = {
         "job_id": job_id,
-        "title": prompt[:36].replace("\n", " ") or "未命名作品",
+        "title": clean_body["title"],
         "status": "queued",
         "stage": "queued",
         "progress": 0,
@@ -2009,7 +2101,25 @@ def create_generation(body: dict[str, Any]):
         "preview_errors": [],
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
-    _queue_job(job, profile, _run_generation, clean_body, profile, api_key)
+    args = (clean_body, profile, api_key)
+    if reference:
+        reference_file = tempfile.TemporaryFile()
+        try:
+            if upload is not None:
+                _write_reference_png(upload, reference_file)
+            else:
+                try:
+                    with reference_path.open("rb") as source:
+                        shutil.copyfileobj(source, reference_file)
+                except FileNotFoundError as exc:
+                    raise HTTPException(status_code=404, detail="作品的参考图不存在。") from exc
+            reference_file.seek(0)
+            _queue_job(job, profile, _run_generation, *args, reference_file)
+        except BaseException:
+            reference_file.close()
+            raise
+    else:
+        _queue_job(job, profile, _run_generation, *args)
     return {"job_id": job_id, "status": "queued"}
 
 

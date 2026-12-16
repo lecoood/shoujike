@@ -72,6 +72,40 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(body["model"], "seedream-image-v5.0-pro")
         self.assertEqual(body["response_format"], "url")
         self.assertEqual(body["size"], "2K")
+        self.assertNotIn("images", body)
+
+    def test_seedream_sends_a_single_reference_to_the_full_frame_generation_endpoint(self):
+        model = "seedream-image-v5.0-pro"
+        reference = tiny_png()
+        response = FakeResponse({"data": [{"b64_json": base64.b64encode(reference).decode("ascii")}]})
+        with patch.object(providers.requests, "post", return_value=response) as post:
+            image = providers.generate_image(
+                "tokenhub_seedream", "https://tokenhub.tencentmaas.com/v1", model,
+                "test-key", "还原平面印花", output_size="1504x3008", reference_image=reference,
+            )
+        self.assertEqual(image.size, (2, 2))
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_args.args[0], "https://tokenhub.tencentmaas.com/v1/wand/si-image/generation")
+        body = post.call_args.kwargs["json"]
+        self.assertEqual(body["prompt"], "还原平面印花")
+        self.assertEqual(body["size"], "1504x3008")
+        self.assertEqual(len(body["images"]), 1)
+        prefix, encoded = body["images"][0].split(",", 1)
+        self.assertEqual(prefix, "data:image/png;base64")
+        self.assertEqual(base64.b64decode(encoded, validate=True), reference)
+        self.assertNotIn("sequential_image_generation", body)
+
+    def test_reference_support_rejects_unverified_models_and_oversized_sources(self):
+        model = "seedream-image-v5.0-pro"
+        self.assertTrue(providers.supports_reference_image("tokenhub_seedream", model))
+        self.assertFalse(providers.supports_reference_image("openai_images", model))
+        self.assertFalse(providers.supports_reference_image("tokenhub_seedream", "seedream-image-v5.0-lite"))
+        with self.assertRaisesRegex(ValueError, "暂不支持参考图"):
+            providers.build_request_payload("openai_images", model, "prompt", reference_image=tiny_png())
+        with patch.object(providers, "SEEDREAM_REFERENCE_MAX_BYTES", 1), self.assertRaisesRegex(ValueError, "请求大小上限"):
+            providers.build_request_payload("tokenhub_seedream", model, "prompt", reference_image=tiny_png())
+        with self.assertRaisesRegex(ValueError, "PNG 或 JPEG"):
+            providers.build_request_payload("tokenhub_seedream", model, "prompt", reference_image=b"invalid")
 
     def test_direct_generation_passes_an_exact_size_to_a_supported_provider(self):
         seedream = "seedream-image-v5.0-pro"

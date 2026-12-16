@@ -126,6 +126,7 @@ class Artwork:
     repair_cost_rmb: float = 0.0
     render_mode: str = "legacy"
     composition_check: dict[str, Any] = field(default_factory=dict)
+    reference_name: str = ""
 
 
 def load_json(path: Path, default: Any) -> Any:
@@ -147,15 +148,25 @@ def safe_name(value: str) -> str:
     return cleaned.strip("._-") or "case"
 
 
-def build_image_prompt(prompt: str, style: str, placement: str, model: str = "", *, direct: bool = False) -> str:
+def build_image_prompt(
+    prompt: str, style: str, placement: str, model: str = "", *, direct: bool = False, reference: bool = False,
+) -> str:
     if direct:
         instructions = (
+            "输出一张铺满四角的竖版平面印花原稿，只画参考图中的图案和连续背景。",
+            "保留参考图可见的主体、配色、风格、纹理与细节，按补充要求调整。"
+            "实拍参考图只还原印在产品表面的图案，校正成正视平面，以周围纹理补画被遮挡的区域。",
+            f"以 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、1:2 画幅构图。"
+            "完整主体与必留标志、文字的整体宽度最多 60%、高度最多 31%，置于横向 20%–80%、纵向 42%–73% 内。"
+            f"顶部 {DIRECT_CAMERA_FRACTION:.0%} 仅画连续背景。百分比只用来安排位置，整幅成图不出现框线、标记、产品外形或展示场景。",
+        ) if reference else (
             "产品模板：UV Apple iPhone 17 Pro Max 天眼阶梯",
             f"绘画方式：{style}。构图：{placement}。{AUTO_PALETTE_GUIDANCE}",
             DIRECT_COMPOSITION_GUIDANCE,
             "上述尺寸与位置限制优先于大特写、标志放顶部或其他会导致越界的描述。",
         )
-        enriched = "\n".join((prompt.strip(), *instructions))
+        custom_prompt = prompt.strip()
+        enriched = "\n".join((custom_prompt, *instructions) if custom_prompt or not reference else instructions)
         if model.strip().lower() == PROVIDER_OPTIONS["tokenhub_seedream"]["model"] and len(enriched) > SEEDREAM_PROMPT_MAX_CHARS:
             available = SEEDREAM_PROMPT_MAX_CHARS - len("\n".join(("", *instructions)))
             raise ValueError(f"含构图规则的 Seedream v5 Pro 提示词最多 {SEEDREAM_PROMPT_MAX_CHARS} 字符，请将自定义描述缩短至 {available} 字符以内。")

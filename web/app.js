@@ -7,6 +7,7 @@ const state = {
   generationJobs: [],
   activeProfile: "",
   selectedArtwork: null,
+  referenceImage: null,
   selectedScreen: "design",
   openSceneIndex: 0,
   jobTimer: null,
@@ -20,6 +21,8 @@ const state = {
 };
 const $ = (id) => document.getElementById(id);
 const unsupportedDirectModelMessage = "此模型暂不支持接近 1:2 的直接生图。请选择 Seedream v5 Pro 或 Hy Image 3.5。";
+const unsupportedReferenceModelMessage = "参考图生图需要 Seedream v5 Pro。";
+const referenceImageMaximumBytes = 20 * 1024 * 1024;
 const printAreaGuidance = $("print-area-guidance").textContent;
 const manualPrintAreaGuidance = "打开「显示打印区与参考线」，对照紫色打印区和摄像头位置人工核对主体。黄色线标出内侧余量，边界按厂家参考图估算。";
 const transformFields = ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"];
@@ -89,6 +92,7 @@ async function effectivePrompt() {
       placement: $("placement").value,
       profile_id: selectedModel?.profile_id || "",
       model: selectedModel?.model || "",
+      reference: Boolean(state.referenceImage),
     }),
   });
   return result.prompt;
@@ -137,10 +141,55 @@ function fillModelPicker() {
 
 function updateDirectModelNote() {
   const profile = state.profiles.find((item) => item.profile_id === $("profile").value);
-  const unsupported = profile?.direct_mode_available === false;
+  const message = state.referenceImage && profile && !profile.reference_image_available
+    ? unsupportedReferenceModelMessage
+    : profile?.direct_mode_available === false ? unsupportedDirectModelMessage : "";
   const note = $("direct-model-note");
-  note.classList.toggle("hidden", !unsupported);
-  note.textContent = unsupported ? unsupportedDirectModelMessage : "";
+  note.classList.toggle("hidden", !message);
+  note.textContent = message;
+}
+
+function setReferenceImage(reference) {
+  if (state.referenceImage?.file) URL.revokeObjectURL(state.referenceImage.url);
+  state.referenceImage = reference;
+  $("reference-file").value = "";
+  $("reference-selection").classList.toggle("hidden", !reference);
+  $("reference-name").textContent = reference?.name || "";
+  $("choose-reference").textContent = reference ? "替换参考图" : "添加参考图";
+  $("style").disabled = Boolean(reference);
+  $("style").title = reference ? "绘画风格默认随参考图，需要调整时可在图案描述中注明。" : "";
+  const thumbnail = $("reference-thumbnail");
+  thumbnail.classList.add("hidden");
+  if (reference) thumbnail.src = reference.url;
+  else thumbnail.removeAttribute("src");
+  setMessage("reference-message", "");
+  $("reference-message").classList.add("hidden");
+  updateDirectModelNote();
+}
+
+function attachReferenceFile(file, fallbackName = "粘贴的参考图") {
+  const supportedMime = /^image\/(jpeg|png|webp|tiff)$/i.test(file.type);
+  const supportedExtension = /\.(jpe?g|png|webp|tiff?)$/i.test(file.name);
+  if (!supportedMime && !supportedExtension) {
+    setMessage("reference-message", "请选择 JPEG、PNG、WebP 或 TIFF 图片。", "error");
+    return;
+  }
+  if (!file.size || file.size > referenceImageMaximumBytes) {
+    setMessage("reference-message", "参考图须大于 0 字节，且不超过 20 MB。", "error");
+    return;
+  }
+  setReferenceImage({ file, name: file.name || fallbackName, url: URL.createObjectURL(file) });
+}
+
+function pasteReferenceImage(event) {
+  if (retrievalOnly() || state.selectedScreen !== "design" || $("workspace").classList.contains("hidden") ||
+      document.querySelector("dialog[open]")) return;
+  const items = Array.from(event.clipboardData?.items || []);
+  const image = items.find((item) => item.kind === "file" && item.type.startsWith("image/"))?.getAsFile()
+    || Array.from(event.clipboardData?.files || []).find((file) => /\.(jpe?g|png|webp|tiff?)$/i.test(file.name));
+  if (!image) return;
+  event.preventDefault();
+  attachReferenceFile(image);
 }
 
 function providerLabel(providerType) {
@@ -589,7 +638,11 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
       $("style").value = state.selectedArtwork.style;
       $("placement").value = state.selectedArtwork.placement;
       $("profile").value = state.selectedArtwork.profile_id;
-      updateDirectModelNote();
+      setReferenceImage(artwork.reference_image_url ? {
+        artworkId: artwork.artwork_id,
+        name: artwork.reference_name || "已保存的参考图",
+        url: artwork.reference_image_url,
+      } : null);
       saveDraft();
     }
     return true;
@@ -812,14 +865,16 @@ function startGenerationPolling() {
 }
 
 async function createGeneration() {
+  if ($("generate").disabled || retrievalOnly()) return;
   const body = {
     prompt: $("prompt").value.trim(),
     profile_id: $("profile").value,
     style: $("style").value,
     placement: $("placement").value,
   };
-  if (!body.prompt) {
-    setMessage("design-message", "先填写图案描述。", "error");
+  const reference = state.referenceImage;
+  if (!body.prompt && !reference) {
+    setMessage("design-message", "请填写图案描述或添加一张参考图。", "error");
     $("prompt").focus();
     return;
   }
@@ -828,20 +883,30 @@ async function createGeneration() {
     setScreen("models");
     return;
   }
-  if (state.profiles.find((profile) => profile.profile_id === body.profile_id)?.direct_mode_available === false) {
-    setMessage("design-message", unsupportedDirectModelMessage, "error");
+  const profile = state.profiles.find((item) => item.profile_id === body.profile_id);
+  if ((reference && !profile?.reference_image_available) || profile?.direct_mode_available === false) {
+    setMessage("design-message", reference ? unsupportedReferenceModelMessage : unsupportedDirectModelMessage, "error");
     $("profile").focus();
     return;
   }
   const button = $("generate");
   button.disabled = true;
-  setMessage("design-message", "图片生成可能需要一段时间，作品会保存在本机。" );
+  setMessage("design-message", reference?.file ? "正在上传参考图并提交生成任务。" : "图片生成可能需要一段时间，作品会保存在本机。");
   saveDraft();
   try {
-    const result = await api("/api/generations", { method: "POST", body: JSON.stringify(body) });
+    let result;
+    if (reference?.file) {
+      const formData = new FormData();
+      formData.append("file", reference.file, reference.name);
+      Object.entries(body).forEach(([key, value]) => formData.append(key, value));
+      result = await api("/api/generations/reference", { method: "POST", body: formData });
+    } else {
+      if (reference) body.reference_artwork_id = reference.artworkId;
+      result = await api("/api/generations", { method: "POST", body: JSON.stringify(body) });
+    }
     upsertGenerationJob({
       job_id: result.job_id,
-      title: body.prompt.slice(0, 36),
+      title: (body.prompt || reference?.name || "参考图生图").slice(0, 36),
       status: result.status,
       stage: "queued",
       progress: 0,
@@ -880,6 +945,7 @@ async function deleteArtwork(artworkId) {
     await api(`/api/artworks/${encodeURIComponent(artworkId)}`, { method: "DELETE" });
     state.deletedArtworkIds.add(artworkId);
     state.artworks = state.artworks.filter((item) => item.artwork_id !== artworkId);
+    if (state.referenceImage?.artworkId === artworkId) setReferenceImage(null);
     if (state.selectedArtwork?.artwork_id === artworkId) {
       window.clearTimeout(state.transformTimer);
       state.selectedArtwork = null;
@@ -1042,7 +1108,15 @@ async function initialize() {
 }
 
 document.querySelectorAll(".nav-item").forEach((button) => button.addEventListener("click", () => setScreen(button.dataset.screen)));
-$("new-work").addEventListener("click", () => { state.selectedArtwork = null; $("direct-fit-message").classList.add("hidden"); renderSelectedArtwork(); $("prompt").value = ""; setScreen("design"); saveDraft(); });
+$("new-work").addEventListener("click", () => {
+  state.selectedArtwork = null;
+  $("direct-fit-message").classList.add("hidden");
+  renderSelectedArtwork();
+  $("prompt").value = "";
+  setReferenceImage(null);
+  setScreen("design");
+  saveDraft();
+});
 $("new-work-from-list").addEventListener("click", () => $("new-work").click());
 $("empty-create").addEventListener("click", () => $("new-work").click());
 $("add-profile").addEventListener("click", () => { clearProfileForm(); onProviderTypeChanged(); $("profile-name").focus(); });
@@ -1054,6 +1128,19 @@ $("save-repair-model").addEventListener("click", saveRepairModelFromButton);
 $("test-repair-model").addEventListener("click", testRepairModel);
 $("delete-repair-model").addEventListener("click", deleteRepairModel);
 $("process-customer-image").addEventListener("click", submitCustomerImage);
+$("choose-reference").addEventListener("click", () => $("reference-file").click());
+$("reference-file").addEventListener("change", (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (file) attachReferenceFile(file);
+});
+$("remove-reference").addEventListener("click", () => setReferenceImage(null));
+$("reference-thumbnail").addEventListener("load", () => $("reference-thumbnail").classList.remove("hidden"));
+$("reference-thumbnail").addEventListener("error", () => {
+  if (!state.referenceImage) return;
+  setMessage("reference-message", "浏览器无法显示此图片的缩略图，生成时将检查文件。", "");
+});
+document.addEventListener("paste", pasteReferenceImage);
 $("generate").addEventListener("click", createGeneration);
 $("render-all").addEventListener("click", renderPreviews);
 $("reuse-work").addEventListener("click", renderPreviews);
