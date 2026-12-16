@@ -7,7 +7,10 @@ const state = {
   generationJobs: [],
   activeProfile: "",
   selectedArtwork: null,
-  referenceImage: null,
+  referenceImages: [],
+  submittingReferences: false,
+  submittingGeneration: false,
+  pastedReferenceCount: 0,
   selectedScreen: "design",
   openSceneIndex: 0,
   jobTimer: null,
@@ -45,7 +48,10 @@ async function api(path, options = {}) {
       location.reload();
     }
     const message = payload?.detail || payload?.message || `HTTP ${response.status}`;
-    throw new Error(typeof message === "string" ? message : JSON.stringify(message));
+    const error = new Error(typeof message === "string" ? message : JSON.stringify(message));
+    error.status = response.status;
+    error.detail = payload?.detail;
+    throw error;
   }
   return payload;
 }
@@ -92,7 +98,7 @@ async function effectivePrompt() {
       placement: $("placement").value,
       profile_id: selectedModel?.profile_id || "",
       model: selectedModel?.model || "",
-      reference: Boolean(state.referenceImage),
+      reference: state.referenceImages.some((reference) => Boolean(reference.url)),
     }),
   });
   return result.prompt;
@@ -141,7 +147,7 @@ function fillModelPicker() {
 
 function updateDirectModelNote() {
   const profile = state.profiles.find((item) => item.profile_id === $("profile").value);
-  const message = state.referenceImage && profile && !profile.reference_image_available
+  const message = state.referenceImages.some((reference) => Boolean(reference.url)) && profile && !profile.reference_image_available
     ? unsupportedReferenceModelMessage
     : profile?.direct_mode_available === false ? unsupportedDirectModelMessage : "";
   const note = $("direct-model-note");
@@ -149,47 +155,132 @@ function updateDirectModelNote() {
   note.textContent = message;
 }
 
-function setReferenceImage(reference) {
-  if (state.referenceImage?.file) URL.revokeObjectURL(state.referenceImage.url);
-  state.referenceImage = reference;
-  $("reference-file").value = "";
-  $("reference-selection").classList.toggle("hidden", !reference);
-  $("reference-name").textContent = reference?.name || "";
-  $("choose-reference").textContent = reference ? "替换参考图" : "添加参考图";
-  $("style").disabled = Boolean(reference);
-  $("style").title = reference ? "绘画风格默认随参考图，需要调整时可在图案描述中注明。" : "";
-  const thumbnail = $("reference-thumbnail");
-  thumbnail.classList.add("hidden");
-  if (reference) thumbnail.src = reference.url;
-  else thumbnail.removeAttribute("src");
-  setMessage("reference-message", "");
-  $("reference-message").classList.add("hidden");
+function referenceSubmissionId() {
+  // randomUUID is unavailable at the workbench's temporary HTTP address.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+function addReferenceImages(references) {
+  state.referenceImages.push(...references.map((reference) => ({
+    status: "ready",
+    submissionId: referenceSubmissionId(),
+    ...reference,
+  })));
+  renderReferenceImages();
+}
+
+function removeReferenceImages(matches) {
+  state.referenceImages = state.referenceImages.filter((reference) => {
+    if (!matches(reference)) return true;
+    if (reference.file && reference.url) URL.revokeObjectURL(reference.url);
+    return false;
+  });
+  renderReferenceImages();
+}
+
+function renderReferenceImages() {
+  const { referenceImages: references, submittingReferences: busy } = state;
+  const hasReferences = references.length > 0;
+  const hasUsableImage = references.some((reference) => Boolean(reference.url));
+  const readyCount = references.filter((reference) => reference.status === "ready").length;
+  const retryCount = references.filter((reference) => reference.status === "unreceived").length;
+  const unknownCount = references.filter((reference) => reference.status === "unknown").length;
+  const list = $("reference-list");
+  const disabled = busy ? " disabled" : "";
+  list.classList.toggle("hidden", !hasReferences);
+  list.innerHTML = references.map((reference) => {
+    const id = reference.submissionId;
+    const name = escapeHtml(reference.name);
+    const preview = reference.url
+      ? `<button type="button" class="reference-preview" data-reference-preview="${id}" aria-label="预览 ${name}"><img src="${escapeHtml(reference.url)}" alt="" loading="lazy"></button>`
+      : "";
+    const retry = reference.status === "unreceived"
+      ? `<button type="button" class="button-secondary small-button" data-reference-retry="${id}"${disabled}>重新提交</button>`
+      : "";
+    const check = reference.status === "unknown"
+      ? `<button type="button" class="button-secondary small-button" data-reference-check="${id}"${disabled}>查看任务记录</button>`
+      : "";
+    return `<li class="reference-row" data-reference-id="${id}">
+      ${preview}<div class="reference-info">${name}<span class="reference-status"></span></div>
+      <div class="reference-row-actions">${retry}${check}<button type="button" class="button-danger small-button" data-reference-remove="${id}" aria-label="移除 ${name}"${disabled}>移除</button></div>
+    </li>`;
+  }).join("");
+  list.querySelectorAll("img").forEach((image) => {
+    const unavailable = () => { image.closest("button").hidden = true; };
+    if (image.complete && !image.naturalWidth) unavailable();
+    else image.addEventListener("error", unavailable);
+  });
+  $("clear-references").classList.toggle("hidden", !hasReferences);
+  ["choose-reference", "clear-references", "new-work", "new-work-from-list", "empty-create"].forEach((id) => {
+    $(id).disabled = busy;
+  });
+  $("style").disabled = hasUsableImage;
+  $("style").title = hasUsableImage ? "绘画风格默认随参考图，需要调整时可在补充描述中注明。" : "";
+  $("reference-count").classList.toggle("hidden", !hasReferences);
+  $("reference-count").textContent = [
+    `${readyCount} 张待生成`,
+    retryCount ? `${retryCount} 张可单独重提` : "",
+    unknownCount ? `${unknownCount} 张待核对任务记录` : "",
+    "每张单独计费",
+  ].filter(Boolean).join(" · ");
+  $("generate").textContent = busy ? "正在逐张提交…" : hasReferences ? `批量生成（${readyCount} 张）` : "✦　生成印花图案";
+  $("generate").disabled = busy || state.submittingGeneration || (hasReferences && !readyCount);
+  renderReferenceProgress();
   updateDirectModelNote();
 }
 
-function attachReferenceFile(file, fallbackName = "粘贴的参考图") {
-  const supportedMime = /^image\/(jpeg|png|webp|tiff)$/i.test(file.type);
-  const supportedExtension = /\.(jpe?g|png|webp|tiff?)$/i.test(file.name);
-  if (!supportedMime && !supportedExtension) {
-    setMessage("reference-message", "请选择 JPEG、PNG、WebP 或 TIFF 图片。", "error");
-    return;
-  }
-  if (!file.size || file.size > referenceImageMaximumBytes) {
-    setMessage("reference-message", "参考图须大于 0 字节，且不超过 20 MB。", "error");
-    return;
-  }
-  setReferenceImage({ file, name: file.name || fallbackName, url: URL.createObjectURL(file) });
+function renderReferenceProgress() {
+  const jobs = new Map(state.generationJobs.map((job) => [job.job_id, job]));
+  const references = new Map(state.referenceImages.map((reference) => [reference.submissionId, reference]));
+  $("reference-list").querySelectorAll("[data-reference-id]").forEach((row) => {
+    const reference = references.get(row.dataset.referenceId);
+    const job = jobs.get(reference.jobId);
+    const status = row.querySelector(".reference-status");
+    const failed = reference.status === "invalid" || reference.status === "unreceived" || job?.status === "failed";
+    status.classList.toggle("error", failed);
+    if (job) {
+      const progress = job.status === "running" ? ` · ${Math.max(0, Math.min(100, Number(job.progress) || 0))}%` : "";
+      status.textContent = `${generationStatusLabel(job)}${progress}${failed && job.message ? ` · ${job.message}` : ""}`;
+    } else {
+      const labels = { ready: "待提交", uploading: "正在提交…", accepted: "已接收", unknown: "提交结果未确认" };
+      status.textContent = reference.message || labels[reference.status] || "";
+    }
+  });
+}
+
+function attachReferenceFiles(files, { pasted = false } = {}) {
+  const references = files.map((file) => {
+    const genericClipboardName = pasted && (!file.name || /^image\.(jpe?g|png|webp|tiff?)$/i.test(file.name));
+    const extension = file.name?.match(/\.[a-z0-9]+$/i)?.[0] || (file.type === "image/jpeg" ? ".jpg" : ".png");
+    const name = genericClipboardName ? `粘贴参考图 ${++state.pastedReferenceCount}${extension}` : file.name || "参考图";
+    const supportedMime = /^image\/(jpeg|png|webp|tiff)$/i.test(file.type);
+    const supportedExtension = /\.(jpe?g|png|webp|tiff?)$/i.test(file.name);
+    if (!supportedMime && !supportedExtension) {
+      return { name, status: "invalid", message: "请选择 JPEG、PNG、WebP 或 TIFF 图片。" };
+    }
+    if (!file.size || file.size > referenceImageMaximumBytes) {
+      return { name, status: "invalid", message: "参考图须大于 0 字节，且不超过 20 MB。" };
+    }
+    return { file, name, url: URL.createObjectURL(file) };
+  });
+  if (references.length) addReferenceImages(references);
 }
 
 function pasteReferenceImage(event) {
   if (retrievalOnly() || state.selectedScreen !== "design" || $("workspace").classList.contains("hidden") ||
       document.querySelector("dialog[open]")) return;
   const items = Array.from(event.clipboardData?.items || []);
-  const image = items.find((item) => item.kind === "file" && item.type.startsWith("image/"))?.getAsFile()
-    || Array.from(event.clipboardData?.files || []).find((file) => /\.(jpe?g|png|webp|tiff?)$/i.test(file.name));
-  if (!image) return;
+  const files = items.filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile()).filter(Boolean);
+  if (!files.length) files.push(...Array.from(event.clipboardData?.files || []).filter((file) =>
+    file.type.startsWith("image/") || /\.(jpe?g|png|webp|tiff?)$/i.test(file.name)));
+  if (!files.length) return;
   event.preventDefault();
-  attachReferenceFile(image);
+  attachReferenceFiles(files, { pasted: true });
 }
 
 function providerLabel(providerType) {
@@ -459,6 +550,7 @@ async function submitCustomerImage() {
       artwork_id: "",
       created_at: new Date().toISOString(),
     });
+    renderGenerationJobs();
     setMessage("customer-image-message", "原图已保存，自动识别与安全检查已排队。", "success");
     startGenerationPolling();
   } catch (error) {
@@ -633,16 +725,18 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
     setMessage("direct-fit-message", "");
     $("direct-fit-message").classList.add("hidden");
     renderSelectedArtwork();
-    if (restorePrompt && !retrievalOnly()) {
+    const pendingReferences = state.referenceImages.some((reference) => reference.file && reference.status !== "accepted");
+    if (restorePrompt && !retrievalOnly() && !state.submittingReferences && !pendingReferences) {
       $("prompt").value = state.selectedArtwork.prompt;
       $("style").value = state.selectedArtwork.style;
       $("placement").value = state.selectedArtwork.placement;
       $("profile").value = state.selectedArtwork.profile_id;
-      setReferenceImage(artwork.reference_image_url ? {
+      removeReferenceImages(() => true);
+      if (artwork.reference_image_url) addReferenceImages([{
         artworkId: artwork.artwork_id,
         name: artwork.reference_name || "已保存的参考图",
         url: artwork.reference_image_url,
-      } : null);
+      }]);
       saveDraft();
     }
     return true;
@@ -798,7 +892,7 @@ function renderGenerationJobs() {
       ? `<a class="job-record-link" href="/api/customer-images/${encodeURIComponent(job.intake_id)}" target="_blank" rel="noopener">查看处理记录</a>`
       : "";
     return `<article class="job-box generation-job ${job.status === "failed" && !recovered ? "job-failed" : ""}">
-      <div class="job-top"><strong class="job-title">${escapeHtml(job.title || "\u56fe\u7247\u751f\u6210\u4efb\u52a1")}</strong><span class="job-status">${status}${!terminal ? ` \u00b7 ${progress}%` : ""}</span></div>
+      <div class="job-top"><strong class="job-title" title="${escapeHtml(job.reference_name || job.title)}">${escapeHtml(job.reference_name || job.title || "\u56fe\u7247\u751f\u6210\u4efb\u52a1")}</strong><span class="job-status">${status}${!terminal ? ` \u00b7 ${progress}%` : ""}</span></div>
       <div class="job-detail">${escapeHtml(message)}</div>
       ${costLabel}${validation}
       <div class="progress-track"><i style="width:${progress}%"></i></div>
@@ -817,22 +911,31 @@ function upsertGenerationJob(job) {
   const previous = index >= 0 ? state.generationJobs[index] : null;
   if (index >= 0) state.generationJobs[index] = { ...previous, ...job };
   else state.generationJobs.push(job);
-  renderGenerationJobs();
   return previous;
 }
 
-async function applyGenerationUpdate(job) {
-  const previous = upsertGenerationJob(job);
-  if ((!previous || previous.status !== "succeeded") && job.status === "succeeded") {
-    await loadArtworks();
-    showToast(job.job_type === "customer_image" ? "\u5ba2\u6237\u6765\u56fe\u5df2\u901a\u8fc7\u6821\u9a8c\u5e76\u4fdd\u5b58\u5230\u4f5c\u54c1\u5217\u8868" : "\u56fe\u6848\u5df2\u751f\u6210\u5e76\u4fdd\u5b58\u5230\u4f5c\u54c1\u5217\u8868");
+async function applyGenerationUpdates(jobs) {
+  const artworkJobs = [];
+  for (const job of jobs) {
+    const previous = upsertGenerationJob(job);
+    if (previous?.status === job.status) continue;
+    if (job.status === "succeeded" || (job.status === "failed" && job.artwork_id && job.job_type !== "customer_image")) {
+      artworkJobs.push(job);
+    }
+    if (job.status === "failed" && job.job_type === "customer_image") {
+      setMessage("customer-image-message", `来图处理失败，原图与检查记录已保留。${job.message || ""}`, "error");
+    }
   }
-  if (previous?.status !== "failed" && job.status === "failed" && job.artwork_id && job.job_type !== "customer_image") {
+  renderGenerationJobs();
+  renderReferenceProgress();
+  if (artworkJobs.length) {
     await loadArtworks();
-    showToast("原图已保存到作品列表，请打开作品查看处理结果。");
-  }
-  if ((!previous || previous.status !== "failed") && job.status === "failed" && job.job_type === "customer_image") {
-    setMessage("customer-image-message", `\u6765\u56fe\u5904\u7406\u5931\u8d25\uff0c\u539f\u56fe\u4e0e\u68c0\u67e5\u8bb0\u5f55\u5df2\u4fdd\u7559\u3002${job.message || ""}`, "error");
+    const [job] = artworkJobs;
+    const message = artworkJobs.length > 1 ? `${artworkJobs.length} 件作品已保存到作品列表。`
+      : job.status === "failed" ? "原图已保存到作品列表，请打开作品查看处理结果。"
+      : job.job_type === "customer_image" ? "客户来图已通过校验并保存到作品列表。"
+      : "图案已生成并保存到作品列表。";
+    showToast(message);
   }
 }
 
@@ -841,12 +944,13 @@ async function pollGenerationJobs() {
   state.pollingJobs = true;
   try {
     const jobs = await api("/api/generations");
-    for (const job of jobs) await applyGenerationUpdate(job);
-    const trackedJobs = state.generationJobs.filter((job) => job.status === "queued" || job.status === "running");
+    const listedIds = new Set(jobs.map((job) => job.job_id));
+    const trackedJobs = state.generationJobs.filter((job) => !listedIds.has(job.job_id) && ["queued", "running"].includes(job.status));
     const results = await Promise.allSettled(trackedJobs.map((job) => api(`/api/generations/${job.job_id}`)));
     for (const result of results) {
-      if (result.status === "fulfilled") await applyGenerationUpdate(result.value);
+      if (result.status === "fulfilled") jobs.push(result.value);
     }
+    await applyGenerationUpdates(jobs);
     if (!state.generationJobs.some((job) => ["queued", "running"].includes(job.status))) {
       window.clearInterval(state.jobTimer);
       state.jobTimer = null;
@@ -864,49 +968,151 @@ function startGenerationPolling() {
   state.jobTimer = window.setInterval(pollGenerationJobs, 1200);
 }
 
-async function createGeneration() {
-  if ($("generate").disabled || retrievalOnly()) return;
+function generationOptions(reference) {
   const body = {
     prompt: $("prompt").value.trim(),
     profile_id: $("profile").value,
     style: $("style").value,
     placement: $("placement").value,
   };
-  const reference = state.referenceImage;
   if (!body.prompt && !reference) {
-    setMessage("design-message", "请填写图案描述或添加一张参考图。", "error");
+    setMessage("design-message", "请填写图案描述或添加参考图。", "error");
     $("prompt").focus();
-    return;
+    return null;
   }
   if (!body.profile_id) {
     setMessage("design-message", "请先选择模型配置。", "error");
     setScreen("models");
-    return;
+    return null;
   }
   const profile = state.profiles.find((item) => item.profile_id === body.profile_id);
   if ((reference && !profile?.reference_image_available) || profile?.direct_mode_available === false) {
     setMessage("design-message", reference ? unsupportedReferenceModelMessage : unsupportedDirectModelMessage, "error");
     $("profile").focus();
-    return;
+    return null;
   }
-  const button = $("generate");
-  button.disabled = true;
-  setMessage("design-message", reference?.file ? "正在上传参考图并提交生成任务。" : "图片生成可能需要一段时间，作品会保存在本机。");
-  saveDraft();
+  return body;
+}
+
+function acceptReferenceJob(reference, job) {
+  reference.jobId = job.job_id;
+  reference.status = "accepted";
+  reference.message = "";
+  if (job.created_at) {
+    applyGenerationUpdates([job]).catch((error) => setMessage("design-message", error.message, "error"));
+  } else if (!state.generationJobs.some((item) => item.job_id === job.job_id)) {
+    upsertGenerationJob({
+      job_id: job.job_id,
+      title: reference.name,
+      reference_name: job.reference_name || reference.name,
+      status: "queued",
+      stage: "queued",
+      progress: 0,
+      message: "参考图已接收。",
+      created_at: new Date().toISOString(),
+    });
+    renderGenerationJobs();
+    renderReferenceProgress();
+  }
+  startGenerationPolling();
+}
+
+async function checkReferenceSubmission(reference) {
   try {
-    let result;
+    const job = await api(`/api/generations/submission/${encodeURIComponent(reference.submissionId)}`);
+    if (!job?.job_id) throw new Error("缺少任务编号。");
+    acceptReferenceJob(reference, job);
+    return true;
+  } catch (error) {
+    if (error.status === 404 && error.detail) {
+      reference.status = "unreceived";
+      reference.message = "任务记录中未找到这张图，可单独重新提交。";
+    } else {
+      reference.status = "unknown";
+      reference.message = "提交结果未确认。请先查看任务记录，以免重复计费。";
+    }
+    return false;
+  }
+}
+
+async function submitReferenceImage(reference, options) {
+  reference.status = "uploading";
+  reference.message = "";
+  renderReferenceProgress();
+  const body = { ...options, submission_id: reference.submissionId };
+  try {
+    let job;
     if (reference?.file) {
       const formData = new FormData();
       formData.append("file", reference.file, reference.name);
       Object.entries(body).forEach(([key, value]) => formData.append(key, value));
-      result = await api("/api/generations/reference", { method: "POST", body: formData });
+      job = await api("/api/generations/reference", { method: "POST", body: formData });
     } else {
-      if (reference) body.reference_artwork_id = reference.artworkId;
-      result = await api("/api/generations", { method: "POST", body: JSON.stringify(body) });
+      body.reference_artwork_id = reference.artworkId;
+      job = await api("/api/generations", { method: "POST", body: JSON.stringify(body) });
     }
+    if (!job?.job_id) throw new Error("缺少任务编号。");
+    acceptReferenceJob(reference, job);
+    return true;
+  } catch (error) {
+    if ([400, 401, 403, 404, 409, 413, 415, 422, 429].includes(error.status)) {
+      reference.status = [413, 415, 422].includes(error.status) ? "invalid" : "unreceived";
+      reference.message = error.message;
+      return ![401, 403, 429].includes(error.status);
+    }
+    return checkReferenceSubmission(reference);
+  }
+}
+
+async function submitReferenceBatch(references) {
+  if (!references.length || state.submittingReferences || retrievalOnly()) return;
+  const body = generationOptions(true);
+  if (!body) return;
+  state.submittingReferences = true;
+  renderReferenceImages();
+  setMessage("design-message", `正在逐张上传 ${references.length} 张参考图。`);
+  saveDraft();
+  let accepted = 0;
+  let paused = null;
+  try {
+    for (const reference of references) {
+      const continueSubmitting = await submitReferenceImage(reference, body);
+      if (reference.status === "accepted") accepted += 1;
+      if (!continueSubmitting) {
+        paused = reference;
+        break;
+      }
+    }
+    const acceptedText = `已接收 ${accepted} 张。`;
+    if (paused) {
+      setMessage("design-message", `${acceptedText} ${paused.name}：${paused.message} 后续待提交的参考图已保留。`, "error");
+    } else if (accepted < references.length) {
+      setMessage("design-message", `${acceptedText} ${references.length - accepted} 张提交失败，请查看各图状态。`, "error");
+    } else {
+      setMessage("design-message", `${acceptedText} 可在任务列表查看每张图的生成进度。`, "success");
+    }
+  } finally {
+    state.submittingReferences = false;
+    renderReferenceImages();
+  }
+}
+
+async function createGeneration() {
+  if ($("generate").disabled || retrievalOnly()) return;
+  if (state.referenceImages.length) {
+    return submitReferenceBatch(state.referenceImages.filter((reference) => reference.status === "ready"));
+  }
+  const body = generationOptions(false);
+  if (!body) return;
+  state.submittingGeneration = true;
+  $("generate").disabled = true;
+  setMessage("design-message", "图片生成可能需要一段时间，完成后可在作品列表查看。");
+  saveDraft();
+  try {
+    const result = await api("/api/generations", { method: "POST", body: JSON.stringify(body) });
     upsertGenerationJob({
       job_id: result.job_id,
-      title: (body.prompt || reference?.name || "参考图生图").slice(0, 36),
+      title: body.prompt.slice(0, 36),
       status: result.status,
       stage: "queued",
       progress: 0,
@@ -915,11 +1121,13 @@ async function createGeneration() {
       preview_errors: [],
       created_at: new Date().toISOString(),
     });
+    renderGenerationJobs();
     startGenerationPolling();
   } catch (error) {
     setMessage("design-message", error.message, "error");
   } finally {
-    button.disabled = false;
+    state.submittingGeneration = false;
+    renderReferenceImages();
   }
 }
 
@@ -945,7 +1153,7 @@ async function deleteArtwork(artworkId) {
     await api(`/api/artworks/${encodeURIComponent(artworkId)}`, { method: "DELETE" });
     state.deletedArtworkIds.add(artworkId);
     state.artworks = state.artworks.filter((item) => item.artwork_id !== artworkId);
-    if (state.referenceImage?.artworkId === artworkId) setReferenceImage(null);
+    removeReferenceImages((reference) => reference.artworkId === artworkId && reference.status !== "uploading");
     if (state.selectedArtwork?.artwork_id === artworkId) {
       window.clearTimeout(state.transformTimer);
       state.selectedArtwork = null;
@@ -1113,7 +1321,7 @@ $("new-work").addEventListener("click", () => {
   $("direct-fit-message").classList.add("hidden");
   renderSelectedArtwork();
   $("prompt").value = "";
-  setReferenceImage(null);
+  removeReferenceImages(() => true);
   setScreen("design");
   saveDraft();
 });
@@ -1130,15 +1338,31 @@ $("delete-repair-model").addEventListener("click", deleteRepairModel);
 $("process-customer-image").addEventListener("click", submitCustomerImage);
 $("choose-reference").addEventListener("click", () => $("reference-file").click());
 $("reference-file").addEventListener("change", (event) => {
-  const file = event.target.files?.[0];
+  const files = Array.from(event.target.files);
   event.target.value = "";
-  if (file) attachReferenceFile(file);
+  attachReferenceFiles(files);
 });
-$("remove-reference").addEventListener("click", () => setReferenceImage(null));
-$("reference-thumbnail").addEventListener("load", () => $("reference-thumbnail").classList.remove("hidden"));
-$("reference-thumbnail").addEventListener("error", () => {
-  if (!state.referenceImage) return;
-  setMessage("reference-message", "浏览器无法显示此图片的缩略图，生成时将检查文件。", "");
+$("clear-references").addEventListener("click", () => removeReferenceImages(() => true));
+$("reference-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("button");
+  const row = button?.closest("[data-reference-id]");
+  const reference = state.referenceImages.find((item) => item.submissionId === row?.dataset.referenceId);
+  if (!reference) return;
+  if (button.hasAttribute("data-reference-preview")) {
+    $("reference-large").src = reference.url;
+    $("reference-caption").textContent = reference.name;
+    $("reference-dialog").showModal();
+  } else if (state.submittingReferences) {
+    return;
+  } else if (button.hasAttribute("data-reference-remove")) {
+    removeReferenceImages((item) => item === reference);
+  } else if (button.hasAttribute("data-reference-retry")) {
+    await submitReferenceBatch([reference]);
+  } else if (button.hasAttribute("data-reference-check")) {
+    button.disabled = true;
+    await checkReferenceSubmission(reference);
+    renderReferenceImages();
+  }
 });
 document.addEventListener("paste", pasteReferenceImage);
 $("generate").addEventListener("click", createGeneration);
@@ -1163,9 +1387,12 @@ $("print-art").addEventListener("keydown", (event) => {
 });
 $("preview-prompt").addEventListener("click", previewPrompt);
 $("close-scene").addEventListener("click", () => $("scene-dialog").close());
+$("close-reference").addEventListener("click", () => $("reference-dialog").close());
 $("rerender-scene").addEventListener("click", () => renderOneScene(state.openSceneIndex));
 $("close-prompt").addEventListener("click", () => $("prompt-dialog").close());
 $("scene-dialog").addEventListener("click", (event) => { if (event.target === $("scene-dialog")) $("scene-dialog").close(); });
+$("reference-dialog").addEventListener("click", (event) => { if (event.target === $("reference-dialog")) $("reference-dialog").close(); });
+$("reference-dialog").addEventListener("close", () => $("reference-large").removeAttribute("src"));
 $("prompt-dialog").addEventListener("click", (event) => { if (event.target === $("prompt-dialog")) $("prompt-dialog").close(); });
 ["prompt", "style", "placement", "profile"].forEach((id) => $(id).addEventListener("input", saveDraft));
 ["prompt", "style", "placement"].forEach((id) => $(id).addEventListener("change", saveDraft));

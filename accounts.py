@@ -385,8 +385,9 @@ class AccountStore:
         with self.connection() as db:
             return [json.loads(row[0]) for row in db.execute(
                 """SELECT payload FROM jobs WHERE account_id=?
-                   ORDER BY status IN ('queued','running') DESC, rowid DESC LIMIT 100""",
-                (account_id,),
+                   ORDER BY status IN ('queued','running') DESC, rowid DESC
+                   LIMIT 100 + (SELECT COUNT(*) FROM jobs WHERE account_id=? AND status IN ('queued','running'))""",
+                (account_id, account_id),
             )]
 
     def job(self, account_id, job_id):

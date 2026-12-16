@@ -515,14 +515,20 @@ def _template_overlay() -> Image.Image:
     return TEMPLATE_OVERLAY
 
 
-def _artwork_folder(artwork_id: str) -> Path:
+def _artwork_folder(artwork_id: str, *, create: bool = False) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", artwork_id):
         raise HTTPException(status_code=400, detail="作品编号格式无效。")
-    root = _scoped(PROJECT_DIR).resolve()
+    root = _scoped(PROJECT_DIR)
+    if create:
+        # Windows can resolve the parent differently once another writer creates it.
+        root.mkdir(parents=True, exist_ok=True)
+    root = root.resolve()
     candidate = root / artwork_id
     folder = candidate.resolve()
     if candidate.is_symlink() or folder.parent != root:
         raise HTTPException(status_code=400, detail="作品路径无效。")
+    if create:
+        folder.mkdir(exist_ok=True)
     return folder
 
 
@@ -714,8 +720,7 @@ def _all_artworks() -> list[Artwork]:
 
 
 def _save_artwork(artwork: Artwork) -> None:
-    folder = _artwork_folder(artwork.artwork_id)
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = _artwork_folder(artwork.artwork_id, create=True)
     image_path = folder / "artwork.png"
     if Path(artwork.image_path).is_absolute() and Path(artwork.image_path) != image_path:
         artwork.image_path = str(image_path)
@@ -852,18 +857,44 @@ def _configured_costs(raw, maximum=1_000_000, required=False):
     return estimate / 1_000_000, ceiling / 1_000_000
 
 
-def _queue_job(job, profile, worker, *args, prepare=None):
+def _find_generation_job_unlocked(job_id: str) -> dict[str, Any] | None:
+    account = ACCOUNT.get()
+    if account:
+        try:
+            return accounts().job(account["id"], job_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            return None
+    job = JOBS.get(job_id)
+    return dict(job) if job is not None else None
+
+
+def _queue_job(job, profile, worker, *args, prepare=None, reference_file=None):
     account = ACCOUNT.get()
     if account:
         _, ceiling = _job_cost(profile, repair=job.get("job_type") == "customer_image")
     with JOBS_LOCK:
+        if job.get("submission_id"):
+            existing = _find_generation_job_unlocked(job["job_id"])
+            if existing is not None:
+                reference_file.close()
+                return existing
         if account:
             accounts().submit(account["id"], job, ceiling, _job_billing())
         JOBS[job["job_id"]] = job
     try:
         if prepare:
             prepare()
-        if account:
+        if reference_file is not None:
+            # Reference jobs start immediately. The executor below serves text and customer-image tasks.
+            threading.Thread(
+                target=copy_context().run,
+                args=(_run_reference_job, worker, job["job_id"], args, reference_file),
+                name=f"imprint-reference-{job['job_id'][:8]}",
+                daemon=True,
+            ).start()
+        elif account:
             GENERATION_EXECUTOR.submit(copy_context().run, _run_account_job, worker, job["job_id"], args)
         else:
             GENERATION_EXECUTOR.submit(worker, job["job_id"], *args)
@@ -873,6 +904,16 @@ def _queue_job(job, profile, worker, *args, prepare=None):
             with JOBS_LOCK:
                 JOBS.pop(job["job_id"], None)
         raise
+    return None
+
+
+def _run_reference_job(worker, job_id, args, reference_file):
+    with reference_file:
+        generation_args = (*args, reference_file)
+        if ACCOUNT.get():
+            _run_account_job(worker, job_id, generation_args)
+        else:
+            worker(job_id, *generation_args)
 
 
 def _run_account_job(worker, job_id, args):
@@ -967,8 +1008,7 @@ def _run_generation(
         _settle_charge(job_id, 1, actual, estimate)
         image = ImageOps.exif_transpose(image)
         artwork_id = uuid.uuid4().hex
-        folder = _artwork_folder(artwork_id)
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = _artwork_folder(artwork_id, create=True)
         image_path = folder / "artwork.png"
         image.save(image_path, format="PNG")
         reference_name = body.get("reference_name", "")
@@ -1086,8 +1126,7 @@ def _create_customer_artwork(
 ) -> Artwork:
     artwork_id = uuid.uuid4().hex
     _update_job(job["job_id"], artwork_id=artwork_id)
-    folder = _artwork_folder(artwork_id)
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = _artwork_folder(artwork_id, create=True)
     image_path = folder / "artwork.png"
     processed_image.convert("RGBA").save(image_path, format="PNG")
     source_folder = folder / "customer_source"
@@ -2020,9 +2059,10 @@ def create_generation(body: dict[str, Any]):
 @app.post("/api/generations/reference")
 def create_reference_generation(
     file: UploadFile = File(...), prompt: str = Form(""), profile_id: str = Form(...),
-    style: str = Form(...), placement: str = Form(...),
+    style: str = Form(...), placement: str = Form(...), submission_id: str = Form(""),
 ):
-    body = {"prompt": prompt, "profile_id": profile_id, "style": style, "placement": placement}
+    body = {"prompt": prompt, "profile_id": profile_id, "style": style, "placement": placement,
+            "submission_id": submission_id}
     return _submit_generation(body, upload=file)
 
 
@@ -2055,9 +2095,37 @@ def _write_reference_png(upload: UploadFile, output: BinaryIO) -> None:
         normalized.save(output, format="PNG")
 
 
+def _reference_submission(submission_id: str) -> tuple[str, str]:
+    try:
+        canonical_id = str(uuid.UUID(submission_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="参考图提交编号格式无效。") from exc
+    account = ACCOUNT.get()
+    scope = account["id"] if account else "local"
+    job_id = hashlib.sha256(f"reference:{scope}:{canonical_id}".encode()).hexdigest()[:32]
+    return canonical_id, job_id
+
+
+def _generation_receipt(job: dict[str, Any]) -> dict[str, Any]:
+    receipt = {"job_id": job["job_id"], "status": job["status"]}
+    if job.get("reference_name"):
+        receipt["reference_name"] = job["reference_name"]
+        receipt["submission_id"] = job.get("submission_id", "")
+    return receipt
+
+
 def _submit_generation(body: dict[str, Any], *, upload: UploadFile | None = None, reference_id: str = ""):
     prompt = str(body.get("prompt", "")).strip()
     reference = upload is not None or bool(reference_id)
+    submission_id = str(body.get("submission_id") or "").strip() if reference else ""
+    if submission_id:
+        submission_id, job_id = _reference_submission(submission_id)
+        with JOBS_LOCK:
+            existing = _find_generation_job_unlocked(job_id)
+        if existing is not None:
+            return _generation_receipt(existing)
+    else:
+        job_id = uuid.uuid4().hex
     if not prompt and not reference:
         raise HTTPException(status_code=400, detail="请填写图案提示词。")
     profile_id = str(body.get("profile_id", ""))
@@ -2088,8 +2156,7 @@ def _submit_generation(body: dict[str, Any], *, upload: UploadFile | None = None
         reference_path = _reference_image_path(artwork)
         reference_name = artwork.reference_name
     clean_body["reference_name"] = reference_name
-    clean_body["title"] = prompt.replace("\n", " ")[:36] or Path(reference_name).stem[:36] or "未命名作品"
-    job_id = uuid.uuid4().hex
+    clean_body["title"] = (Path(reference_name).stem or prompt).replace("\n", " ")[:36] or "未命名作品"
     job = {
         "job_id": job_id,
         "title": clean_body["title"],
@@ -2101,6 +2168,10 @@ def _submit_generation(body: dict[str, Any], *, upload: UploadFile | None = None
         "preview_errors": [],
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
+    if reference:
+        job.update(reference_name=reference_name, job_type="reference_image")
+        if submission_id:
+            job["submission_id"] = submission_id
     args = (clean_body, profile, api_key)
     if reference:
         reference_file = tempfile.TemporaryFile()
@@ -2114,13 +2185,15 @@ def _submit_generation(body: dict[str, Any], *, upload: UploadFile | None = None
                 except FileNotFoundError as exc:
                     raise HTTPException(status_code=404, detail="作品的参考图不存在。") from exc
             reference_file.seek(0)
-            _queue_job(job, profile, _run_generation, *args, reference_file)
+            existing = _queue_job(job, profile, _run_generation, *args, reference_file=reference_file)
+            if existing is not None:
+                return _generation_receipt(existing)
         except BaseException:
             reference_file.close()
             raise
     else:
         _queue_job(job, profile, _run_generation, *args)
-    return {"job_id": job_id, "status": "queued"}
+    return _generation_receipt({**job, "status": "queued"})
 
 
 @app.get("/api/generations")
@@ -2133,7 +2206,21 @@ def list_generations():
             for job in JOBS.values()
             if job.get("status") in {"queued", "running"}
         ]
-    return sorted(active_jobs, key=lambda job: job.get("created_at", ""))
+        recent_references = [
+            dict(job) for job in reversed(JOBS.values())
+            if job.get("reference_name") and job.get("status") not in {"queued", "running"}
+        ][:100]
+    return sorted(active_jobs, key=lambda job: job.get("created_at", "")) + recent_references
+
+
+@app.get("/api/generations/submission/{submission_id}")
+def get_reference_submission(submission_id: str):
+    _, job_id = _reference_submission(submission_id)
+    with JOBS_LOCK:
+        job = _find_generation_job_unlocked(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="尚未找到这次参考图提交。")
+    return job
 
 
 @app.get("/api/generations/{job_id}")

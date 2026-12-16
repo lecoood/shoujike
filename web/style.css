@@ -299,21 +299,48 @@ select{cursor:pointer}
   font-size:10px;
   line-height:1.6;
   margin:6px 0 0}
-.reference-selection{display:flex;
+.reference-actions,.reference-row{display:flex;
   align-items:center;
-  gap:9px;
-  margin-top:8px}
-.reference-selection img{width:52px;
-  height:52px;
-  object-fit:contain;
-  background:#f4f7f5;
+  gap:8px}
+.reference-actions{justify-content:space-between}
+.reference-list{display:grid;
+  gap:6px;
+  max-height:260px;
+  overflow:auto;
+  margin:8px 0 0;
+  padding:0;
+  list-style:none}
+.reference-row{min-height:45px;
+  padding:4px;
+  background:#f7faf8;
   border-radius:5px}
-.reference-selection p{flex:1;
+.reference-preview{flex:0 0 42px;
+  height:42px;
+  padding:0;
+  overflow:hidden;
+  border:1px solid #dfe7e2;
+  border-radius:5px;
+  background:#fff;
+  cursor:zoom-in}
+.reference-preview img{width:100%;
+  height:100%;
+  object-fit:contain;
+  display:block}
+.reference-info{flex:1;
   min-width:0;
-  margin:0;
   color:var(--ink);
   font-size:10px;
   overflow-wrap:anywhere}
+.reference-status,.reference-count{color:var(--muted);
+  font-size:10px;
+  line-height:1.55}
+.reference-status{display:block}
+.reference-status.error{color:#ad4f43}
+.reference-row-actions{display:flex;
+  flex-wrap:wrap;
+  justify-content:flex-end;
+  gap:4px}
+.reference-count{margin:6px 0 0}
 .prompt-note{display:flex;
   align-items:flex-start;
   gap:7px;

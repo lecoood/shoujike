@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -955,6 +956,147 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertTrue(400 <= unsupported.status_code < 500, unsupported.text)
             self.assertIn("参考图", unsupported.json()["detail"])
             queue.assert_not_called()
+
+    def test_six_reference_uploads_generate_at_once_and_keep_their_own_images(self):
+        self.save_seedream_profile()
+        release = threading.Event()
+        all_started = threading.Event()
+        received_lock = threading.Lock()
+        received = set()
+        submissions = {}
+        fields = {"profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}
+
+        def mocked_image(*_args, output_size, reference_image):
+            self.assertEqual(output_size, "1504x3008")
+            with Image.open(io.BytesIO(reference_image)) as source:
+                color = source.getpixel((0, 0))
+            with received_lock:
+                received.add(color)
+                if len(received) == 6:
+                    all_started.set()
+            if not release.wait(15):
+                raise TimeoutError("Reference worker was not released")
+            return Image.new("RGB", (64, 128), color)
+
+        with (
+            patch.object(web_server, "generate_image", side_effect=mocked_image) as generate,
+            patch.object(web_server, "_render_artwork_scene") as render,
+        ):
+            try:
+                for index in range(6):
+                    submission_id = str(uuid.uuid4())
+                    color = (42, 80, 40 + index)
+                    name = f"art-{index}.png"
+                    image = io.BytesIO()
+                    Image.new("RGB", (96, 96), color).save(image, format="PNG")
+                    response = self.request(
+                        "POST", "/api/generations/reference", data={**fields, "submission_id": submission_id},
+                        files={"file": (name, image.getvalue(), "image/png")},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    job = response.json()
+                    submissions[job["job_id"]] = (submission_id, name, color)
+                    self.assertEqual(job["submission_id"], submission_id)
+                    self.assertEqual(job["reference_name"], name)
+
+                self.assertTrue(all_started.wait(5), "All six reference jobs should reach the model before releasing any")
+                active = self.request("GET", "/api/generations").json()
+                self.assertEqual({job["job_id"] for job in active}, set(submissions))
+                self.assertTrue(all(job["stage"] == "generating" for job in active), active)
+            finally:
+                release.set()
+                jobs = {job_id: self.wait_for_generation(job_id) for job_id in submissions}
+
+            self.assertEqual(generate.call_count, 6)
+            artwork_ids = set()
+            for job_id, job in jobs.items():
+                submission_id, name, color = submissions[job_id]
+                self.assertEqual(job["status"], "succeeded", job)
+                self.assertEqual(job["reference_name"], name)
+                self.assertEqual(self.request("GET", f"/api/generations/submission/{submission_id}").json(), job)
+                artwork_ids.add(job["artwork_id"])
+                artwork = self.request("GET", f"/api/artworks/{job['artwork_id']}").json()
+                self.assertEqual(artwork["reference_name"], name)
+                self.assertEqual(artwork["prompt"], "")
+                saved = self.request("GET", artwork["reference_image_url"])
+                self.assertEqual(saved.status_code, 200)
+                with Image.open(io.BytesIO(saved.content)) as source:
+                    self.assertEqual(source.getpixel((0, 0)), color)
+                rendered_indexes = [
+                    call.args[1] for call in render.call_args_list if call.args[0].artwork_id == job["artwork_id"]
+                ]
+                self.assertEqual(rendered_indexes, list(range(1, 9)))
+            self.assertEqual(len(artwork_ids), 6)
+
+    def test_reference_submission_retry_is_account_scoped_and_charges_once(self):
+        self.save_seedream_profile()
+        settings = web_server.load_json(web_server.SETTINGS_PATH, {})
+        settings["profiles"][0].update(estimated_cost_rmb=0.25, max_cost_rmb=0.6)
+        web_server.save_json(web_server.SETTINGS_PATH, settings)
+        store = web_server.accounts()
+        store.initialize()
+        password = "example-password-123"
+        account_cookies = {}
+        for email in ("owner@example.test", "other@example.test"):
+            invite = store.invite(email, 7, None, "shared", 1, 2_000_000, ["seedream-test"], False)
+            store.redeem(invite, password, "activate")
+            account_cookies[email] = {web_server.SESSION_COOKIE: store.login(email, password, "tests")}
+        owner = account_cookies["owner@example.test"]
+        other = account_cookies["other@example.test"]
+        fields = {"profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}
+        image = io.BytesIO()
+        Image.new("RGB", (96, 96), "green").save(image, format="PNG")
+        image_bytes = image.getvalue()
+        headers = {"Origin": self.base_url}
+
+        def submit(submission_id, content=image_bytes):
+            return self.request(
+                "POST", "/api/generations/reference", headers=headers, cookies=owner,
+                data={**fields, "submission_id": submission_id},
+                files={"file": ("reference.png", content, "image/png")},
+            )
+
+        def mocked_image(*_args, report_cost, output_size, reference_image):
+            self.assertEqual(output_size, "1504x3008")
+            self.assertTrue(reference_image)
+            report_cost(0.5)
+            return Image.new("RGB", (64, 128), "navy")
+
+        with (
+            patch.object(web_server, "generate_image", side_effect=mocked_image) as generate,
+            patch.object(web_server, "_render_artwork_scene"),
+        ):
+            submission_id = str(uuid.uuid4())
+            lookup = f"/api/generations/submission/{submission_id}"
+            broken = submit(submission_id, b"broken image")
+            self.assertEqual(broken.status_code, 400, broken.text)
+            self.assertEqual(self.request("GET", lookup, cookies=owner).status_code, 404)
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                first, duplicate = list(workers.map(submit, [submission_id, submission_id]))
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(duplicate.status_code, 200, duplicate.text)
+            job_id = first.json()["job_id"]
+            self.assertEqual(duplicate.json()["job_id"], job_id)
+            job = self.wait_for_generation(job_id, cookies=owner)
+            self.assertEqual(job["status"], "succeeded", job)
+            self.assertEqual(self.request("GET", lookup, cookies=owner).json(), job)
+            self.assertEqual(self.request("GET", lookup, cookies=other).status_code, 404)
+
+            next_id = str(uuid.uuid4())
+            denied = submit(next_id)
+            self.assertEqual(denied.status_code, 429, denied.text)
+            self.assertEqual(self.request("GET", f"/api/generations/submission/{next_id}", cookies=owner).status_code, 404)
+            store.initialize()
+            repeated = submit(submission_id)
+            self.assertEqual(repeated.status_code, 200, repeated.text)
+            self.assertEqual(repeated.json()["job_id"], job_id)
+            generate.assert_called_once()
+
+        account_id = next(member["id"] for member in store.members() if member["email"] == "owner@example.test")
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["daily_used"], 1)
+        self.assertEqual(usage["spent_rmb"], 0.5)
 
     def test_reference_read_and_reuse_require_artwork_ownership(self):
         self.save_seedream_profile()
