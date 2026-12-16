@@ -44,8 +44,29 @@ class PrintWorkflowTests(unittest.TestCase):
         for requirement in ("1132 × 2264 px", "比例 1:2", "顶部 35%", "所有关联物体的完整轮廓", "紫色打印区域内", "黄色安全线", "背景自然连续铺满四边"):
             self.assertIn(requirement, prompt)
         self.assertLessEqual(len(prompt), 600)
+
+    def test_direct_prompt_prioritizes_size_and_position_limits_for_the_entire_racecar_group(self):
+        text = "赛车大特写，车身尽量撑满画面，标志放顶部。"
+        prompt = app.build_image_prompt(text, "写实摄影", "满版", "seedream-image-v5.0-pro", direct=True)
+        description, _, instructions = prompt.partition("\n")
+        self.assertEqual(description, text)
+        self.assertRegex(instructions, r"宽(?:度)?(?:不得超过|不超过|≤)\s*(?:画布的?\s*)?60%")
+        self.assertRegex(instructions, r"高(?:度)?(?:不得超过|不超过|≤)\s*(?:画布的?\s*)?31%")
+        self.assertRegex(instructions, r"(?:必须|须)落在横向\s*20%[–-]80%、纵向\s*42%[–-]73%")
+        self.assertRegex(instructions, r"车头[^。]*车尾[^。]*车轮[^。]*标志[^。]*文字[^。]*(?:一组|同一范围)")
+        self.assertRegex(instructions, r"优先于[^。]*特写[^。]*标志[^。]*(?:顶部|上方)")
+
+    def test_direct_seedream_prompt_accepts_exact_limit_without_truncating_description(self):
+        def build(description):
+            return app.build_image_prompt(description, "写实摄影", "满版", "seedream-image-v5.0-pro", direct=True)
+
+        available = 600 - len(build(""))
+        description = "车" * available
+        prompt = build(description)
+        self.assertEqual(len(prompt), 600)
+        self.assertTrue(prompt.startswith(description + "\n"))
         with self.assertRaisesRegex(ValueError, "600"):
-            app.build_image_prompt("赛车" * 300, "商业摄影", "满版", "seedream-image-v5.0-pro", direct=True)
+            build(description + "车")
 
     def test_direct_composition_validates_all_subjects_against_real_template(self):
         image = Image.new("RGB", (160, 320), (36, 62, 90))

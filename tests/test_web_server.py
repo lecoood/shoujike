@@ -727,7 +727,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         draw.line((0, 0, 0, 95), fill="yellow", width=2)
         draw.line((47, 0, 47, 95), fill="green", width=2)
         fields = {
-            "prompt": "靛蓝与金色的天眼阶梯纹样",
+            "prompt": "靛蓝与金色的赛车大特写，标志放顶部",
             "profile_id": "seedream-test",
             "style": "细腻纹理",
             "placement": "满版",
@@ -746,7 +746,10 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertFalse(job["preview_errors"], job)
         generate.assert_called_once()
         validate.assert_called_once()
-        self.assertEqual(generate.call_args.args[4], prompt_preview.json()["prompt"])
+        sent_prompt = generate.call_args.args[4]
+        self.assertEqual(sent_prompt, prompt_preview.json()["prompt"])
+        for requirement in ("60%", "31%", "20%–80%", "42%–73%", "车头", "车尾", "车轮", "标志", "文字"):
+            self.assertIn(requirement, sent_prompt.partition("\n")[2])
         self.assertEqual(generate.call_args.kwargs["output_size"], "1504x3008")
         artwork_id = job["artwork_id"]
         artwork_url = f"/api/artworks/{artwork_id}"

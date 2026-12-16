@@ -51,11 +51,13 @@ CAMERA_SAFE_COMPOSITION_GUIDANCE = (
     "即使指定大特写或上方构图，仍须遵守主体尺寸和黄色安全框。"
 )
 DIRECT_COMPOSITION_GUIDANCE = (
-    f"按 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、比例 1:2 的纵向参考画布构图。"
-    f"顶部 {DIRECT_CAMERA_FRACTION:.0%} 仅放背景、纹理和非关键装饰，预留摄像头遮挡。"
-    "主图及所有关联物体的完整轮廓都要位于紫色打印区域内，向内留出黄色安全线的余量，避开镜头孔、壳边和圆角。"
-    "主体优先集中于横向 20%–80%、纵向 42%–73% 的下方中央，避免特写把关键部分截断。"
-    "背景自然连续铺满四边，延续边缘纹理与细节。只生成平面图案，不画参考线、遮罩颜色、手机壳或镜头。"
+    f"按 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、比例 1:2 构图。"
+    "主体和必留元素算作一组，整体宽度不得超过画布的 60%，高度不得超过画布的 31%。"
+    "主体及所有关联物体的完整轮廓必须落在横向 20%–80%、纵向 42%–73% 的范围内，"
+    "并位于紫色打印区域内，留出黄色安全线余量。"
+    "赛车的车头、车尾、全部车轮、必留标志和文字都算入这一组。空间不足时画小整组。"
+    f"顶部 {DIRECT_CAMERA_FRACTION:.0%} 仅放背景、纹理和非关键装饰。"
+    "背景自然连续铺满四边。只画平面印花，不画参考线、遮罩颜色、手机壳或镜头。"
 )
 SCENE_NAMES = [
     "正面酒红手持", "花瓶侧握", "黑壳斜握", "象牙白平铺",
@@ -151,7 +153,7 @@ def build_image_prompt(prompt: str, style: str, placement: str, model: str = "",
             "产品模板：UV Apple iPhone 17 Pro Max 天眼阶梯",
             f"绘画方式：{style}。构图：{placement}。{AUTO_PALETTE_GUIDANCE}",
             DIRECT_COMPOSITION_GUIDANCE,
-            "上述主体与边界规则适用于所有构图，优先于特写或上方构图要求。",
+            "上述尺寸与位置限制优先于大特写、标志放顶部或其他会导致越界的描述。",
         )
         enriched = "\n".join((prompt.strip(), *instructions))
         if model.strip().lower() == PROVIDER_OPTIONS["tokenhub_seedream"]["model"] and len(enriched) > SEEDREAM_PROMPT_MAX_CHARS:
