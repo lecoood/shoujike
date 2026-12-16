@@ -696,7 +696,7 @@ def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
 def build_template_overlay() -> Image.Image:
     if not TEMPLATE_REFERENCE.is_file():
         raise FileNotFoundError(f"厂家参考线文件不存在：{TEMPLATE_REFERENCE.name}")
-    if not PRINTABLE_AREA_MASK.is_file() or not SUBJECT_SAFE_AREA_MASK.is_file():
+    if not PRINTABLE_AREA_MASK.is_file():
         raise FileNotFoundError("厂家打印区参考遮罩文件缺失。")
 
     with Image.open(TEMPLATE_REFERENCE) as source:
