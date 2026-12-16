@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,8 +59,15 @@ class PrintWorkflowTests(unittest.TestCase):
         ImageDraw.Draw(camera_mask).rectangle((5, 5, 30, 35), fill=255)
 
         with tempfile.TemporaryDirectory() as directory:
-            camera_path = Path(directory) / "camera.png"
-            camera_mask.save(camera_path)
+            camera_path = Path(directory) / "camera.json"
+            camera_path.write_text(json.dumps({
+                "canvas_size_px": [1132, 2264],
+                "shape": "rounded_rectangle",
+                "bounds_px": [5, 5, 31, 36],
+                "radius_px": 5,
+                "production_ready": True,
+                "measurement_status": "test_fixture",
+            }), encoding="utf-8")
             with patch("workbench_core.CAMERA_EXCLUSION_MASK", camera_path), \
                  patch("workbench_core.segment_customer_subject", side_effect=lambda source: (mask, mask.getbbox(), 0.05)):
                 details = validate_direct_artwork(image)
@@ -76,8 +84,15 @@ class PrintWorkflowTests(unittest.TestCase):
         mask = Image.new("L", image.size, 0)
         ImageDraw.Draw(mask).rectangle((5, 175, 59, 220), fill=255)
         with tempfile.TemporaryDirectory() as directory:
-            camera_path = Path(directory) / "camera.png"
-            Image.new("L", image.size, 0).save(camera_path)
+            camera_path = Path(directory) / "camera.json"
+            camera_path.write_text(json.dumps({
+                "canvas_size_px": [1132, 2264],
+                "shape": "rounded_rectangle",
+                "bounds_px": [5, 5, 31, 36],
+                "radius_px": 5,
+                "production_ready": True,
+                "measurement_status": "test_fixture",
+            }), encoding="utf-8")
             with patch("workbench_core.CAMERA_EXCLUSION_MASK", camera_path), \
                  patch("workbench_core.segment_customer_subject", return_value=(mask, mask.getbbox(), 0.05)):
                 self.assertEqual(validate_direct_artwork(image)["status"], "out_of_bounds")
