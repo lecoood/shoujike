@@ -39,6 +39,7 @@ from accounts import AccountStore, BEIJING, email_address, money, now, status as
 
 from model_providers import (
     PROVIDER_OPTIONS,
+    direct_generation_size,
     format_api_error,
     generate_image,
     model_catalog_url,
@@ -78,6 +79,7 @@ from workbench_core import (
     save_json,
     segment_customer_subject,
     validate_customer_image,
+    validate_direct_artwork,
 )
 from model_providers import edit_image, probe_image_edit_endpoint
 
@@ -94,6 +96,7 @@ PRINT_PREVIEW_LOCKS: dict[str, threading.Lock] = {}
 PRINT_PREVIEW_LOCKS_GUARD = threading.Lock()
 IMAGE_CACHE_CONTROL = "private, max-age=31536000, immutable"
 TEMPLATE_OVERLAY: Image.Image | None = None
+DIRECT_RENDERER_VERSION = "direct-full-frame-1"
 PROVIDER_LABELS = {
     "tokenhub_seedream": "TokenHub · Seedream v5 Pro",
     "tokenhub_hy": "TokenHub · Hy Image 3.5",
@@ -409,6 +412,8 @@ def _profiles_public(settings: dict[str, Any]) -> list[dict[str, Any]]:
     for item in settings.get("profiles", []):
         profile = dict(item)
         profile["has_api_key"] = bool(_get_api_key(profile["profile_id"]))
+        config = model_profile_from_data(item)
+        profile["direct_mode_available"] = direct_generation_size(config.provider_type, config.model) is not None
         if _job_billing() == "shared":
             profile.pop("base_url", None)
             profile.pop("estimated_cost_rmb", None)
@@ -529,23 +534,43 @@ def _load_artwork(artwork_id: str) -> Artwork:
     return artwork
 
 
-def _preview_renderer_version_path(artwork_id: str) -> Path:
-    return _artwork_folder(artwork_id) / "previews" / "renderer_version.txt"
+def _renderer_version(render_mode: str) -> str:
+    return DIRECT_RENDERER_VERSION if render_mode == "direct" else RENDERER_VERSION
 
 
-def _read_preview_renderer_version(artwork_id: str) -> str:
+def _scene_preview_dir(artwork_id: str, render_mode: str) -> Path:
+    folder = _artwork_folder(artwork_id) / "previews"
+    if render_mode == "direct":
+        return folder / DIRECT_RENDERER_VERSION
+    return folder
+
+
+def _preview_renderer_version_path(artwork_id: str, render_mode: str = "legacy") -> Path:
+    return _scene_preview_dir(artwork_id, render_mode) / "renderer_version.txt"
+
+
+def _read_preview_renderer_version(artwork_id: str, render_mode: str = "legacy") -> str:
     try:
-        return _preview_renderer_version_path(artwork_id).read_text(encoding="ascii").strip()
+        return _preview_renderer_version_path(artwork_id, render_mode).read_text(encoding="ascii").strip()
     except OSError:
         return ""
 
 
-def _write_preview_renderer_version(artwork_id: str) -> None:
-    path = _preview_renderer_version_path(artwork_id)
+def _write_preview_renderer_version(artwork_id: str, render_mode: str = "legacy") -> None:
+    path = _preview_renderer_version_path(artwork_id, render_mode)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".txt.tmp")
-    temporary.write_text(RENDERER_VERSION, encoding="ascii")
+    temporary.write_text(_renderer_version(render_mode), encoding="ascii")
     temporary.replace(path)
+
+
+def _direct_artwork_is_blocked(artwork: Artwork) -> bool:
+    return artwork.render_mode == "direct" and artwork.composition_check.get("status") != "passed"
+
+
+def _require_composition_pass(artwork: Artwork) -> None:
+    if _direct_artwork_is_blocked(artwork):
+        raise ValueError(artwork.composition_check.get("message") or "原图尚未通过紫色打印区检查。")
 
 
 def _public_artwork(artwork: Artwork) -> dict[str, Any]:
@@ -555,13 +580,15 @@ def _public_artwork(artwork: Artwork) -> dict[str, Any]:
     cache_suffix = "&account=1" if ACCOUNT.get() else ""
     value["image_url"] = f"/api/artworks/{artwork.artwork_id}/image?v={image_version}{cache_suffix}"
     value["print_preview_version"] = _print_preview_version(artwork)
-    value["preview_renderer_version"] = _read_preview_renderer_version(artwork.artwork_id)
+    value["preview_renderer_version"] = _read_preview_renderer_version(artwork.artwork_id, artwork.render_mode)
+    value["expected_preview_renderer_version"] = _renderer_version(artwork.render_mode)
     value.pop("image_path", None)
-    preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
+    preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
+    blocked = _direct_artwork_is_blocked(artwork)
     previews = []
     for index in range(1, 9):
         image_path = preview_dir / f"scene_{index:02d}.png"
-        ready = image_path.is_file()
+        ready = not blocked and image_path.is_file()
         version = ""
         if ready:
             preview_stat = image_path.stat()
@@ -580,7 +607,7 @@ def _public_artwork(artwork: Artwork) -> dict[str, Any]:
 def _print_preview_version(artwork: Artwork) -> str:
     source_stat = Path(artwork.image_path).stat()
     signature = (
-        RENDERER_VERSION,
+        _renderer_version(artwork.render_mode),
         bool(ACCOUNT.get()),
         source_stat.st_mtime_ns,
         source_stat.st_size,
@@ -634,20 +661,22 @@ def _scene_file_version(path: Path) -> str:
 
 def _ensure_artwork_previews_current(artwork: Artwork, force: bool = False) -> list[Path]:
     with _print_preview_lock(artwork.artwork_id):
-        preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
-        preview_paths = [preview_dir / f"scene_{index:02d}.png" for index in range(1, 9)]
-        previews_are_current = (
-            _read_preview_renderer_version(artwork.artwork_id) == RENDERER_VERSION
-            and all(path.is_file() for path in preview_paths)
-        )
-        if not force and previews_are_current:
-            return preview_paths
-        rendered = [
-            _render_artwork_scene_unlocked(artwork, index)
-            for index in range(1, 9)
-        ]
-        _write_preview_renderer_version(artwork.artwork_id)
-        return rendered
+        return _ensure_artwork_previews_unlocked(artwork, force)
+
+
+def _ensure_artwork_previews_unlocked(artwork: Artwork, force: bool = False) -> list[Path]:
+    _require_composition_pass(artwork)
+    preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
+    preview_paths = [preview_dir / f"scene_{index:02d}.png" for index in range(1, 9)]
+    previews_are_current = (
+        _read_preview_renderer_version(artwork.artwork_id, artwork.render_mode) == _renderer_version(artwork.render_mode)
+        and all(path.is_file() for path in preview_paths)
+    )
+    if not force and previews_are_current:
+        return preview_paths
+    rendered = [_render_artwork_scene_unlocked(artwork, index) for index in range(1, 9)]
+    _write_preview_renderer_version(artwork.artwork_id, artwork.render_mode)
+    return rendered
 
 
 def _all_artworks() -> list[Artwork]:
@@ -685,19 +714,32 @@ def _render_artwork_scene(artwork: Artwork, index: int) -> Path:
 
 
 def _render_artwork_scene_unlocked(artwork: Artwork, index: int) -> Path:
+    _require_composition_pass(artwork)
     scenes = ensure_scenes()
     calibrations = load_calibrations()
     if len(scenes) != 8 or len(calibrations) != 8:
         raise ValueError("PSD 场景或透视标定未完整配置，无法生成成品预览。")
     if index < 1 or index > 8:
         raise ValueError("场景编号必须为 1 到 8。")
-    mockup_art = fit_mockup_canvas(_cached_print_canvas(artwork))
+    if artwork.render_mode == "direct":
+        mockup_art = _cached_direct_mockup_canvas(artwork.image_path, _print_preview_version(artwork))
+    else:
+        mockup_art = fit_mockup_canvas(_cached_print_canvas(artwork))
     result = render_scene(scenes[index - 1], mockup_art, calibrations[index - 1])
-    preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
+    preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
     preview_dir.mkdir(parents=True, exist_ok=True)
     output_path = preview_dir / f"scene_{index:02d}.png"
-    result.save(output_path, format="PNG")
+    temporary = output_path.with_suffix(".png.tmp")
+    result.save(temporary, format="PNG")
+    temporary.replace(output_path)
     return output_path
+
+
+@lru_cache(maxsize=2)
+def _cached_direct_mockup_canvas(image_path: str, version: str) -> Image.Image:
+    del version
+    with Image.open(image_path) as source:
+        return fit_mockup_canvas(source, direct=True)
 
 
 @lru_cache(maxsize=4)
@@ -885,7 +927,6 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
     prompt = body["prompt"].strip()
     style = body["style"]
     placement = body["placement"]
-    enriched = build_image_prompt(prompt, style, placement, profile.model)
     try:
         estimate = _start_charge(job_id, 1, profile)
         actual = None
@@ -894,11 +935,15 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
             actual = amount
         try:
             options = {"report_cost": record_cost} if ACCOUNT.get() else {}
-            image = generate_image(profile.provider_type, profile.base_url, profile.model, api_key, enriched, **options)
+            image = generate_image(
+                profile.provider_type, profile.base_url, profile.model, api_key, body["enriched_prompt"],
+                output_size=body["output_size"], **options,
+            )
         except Exception:
             _settle_charge(job_id, 1, actual, estimate, failed=True)
             raise
         _settle_charge(job_id, 1, actual, estimate)
+        image = ImageOps.exif_transpose(image)
         artwork_id = uuid.uuid4().hex
         folder = _artwork_folder(artwork_id)
         folder.mkdir(parents=True, exist_ok=True)
@@ -917,8 +962,21 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
             placement=placement,
             created_at=datetime.now().isoformat(timespec="seconds"),
             image_path=str(image_path),
+            render_mode="direct",
+            composition_check={"status": "pending", "message": "原图已保存，正在检查主体位置。"},
         )
         _save_artwork(artwork)
+        _update_job(job_id, stage="checking_composition", progress=5, artwork_id=artwork_id,
+                    message=artwork.composition_check["message"])
+        with _print_preview_lock(artwork_id):
+            artwork.composition_check = validate_direct_artwork(image)
+            _save_artwork(artwork)
+        if _direct_artwork_is_blocked(artwork):
+            _update_job(
+                job_id, status="failed", stage="failed", progress=100,
+                message=artwork.composition_check["message"], completed_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            return
         _update_job(job_id, stage="rendering_previews", progress=10, artwork_id=artwork_id, message="图案已保存，正在合成 8 张场景预览。")
         preview_errors = []
         for index in range(1, 9):
@@ -934,7 +992,7 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
             )
         if not preview_errors:
             with _print_preview_lock(artwork_id):
-                _write_preview_renderer_version(artwork_id)
+                _write_preview_renderer_version(artwork_id, artwork.render_mode)
         _update_job(
             job_id,
             status="succeeded",
@@ -1729,8 +1787,16 @@ def prompt_preview(body: dict[str, Any]):
         raise HTTPException(status_code=400, detail="请先填写图案描述。")
     if style not in STYLE_OPTIONS or placement not in PLACEMENT_OPTIONS:
         raise HTTPException(status_code=400, detail="绘画方式或构图区域不受支持。")
-    model = str(body.get("model", "")).strip()[:200]
-    return {"prompt": build_image_prompt(prompt[:8000], style, placement, model)}
+    profile_id = str(body.get("profile_id", "")).strip()
+    model = _profile(profile_id).model if profile_id else str(body.get("model", "")).strip()[:200]
+    return {"prompt": _direct_prompt(prompt, style, placement, model)}
+
+
+def _direct_prompt(prompt: str, style: str, placement: str, model: str) -> str:
+    try:
+        return build_image_prompt(prompt, style, placement, model, direct=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.get("/api/scenes/{index}.png")
@@ -1780,6 +1846,8 @@ def list_artworks():
 @app.get("/api/artworks/{artwork_id}")
 def get_artwork(artwork_id: str):
     artwork = _load_artwork(artwork_id)
+    if _direct_artwork_is_blocked(artwork):
+        return _public_artwork(artwork)
     try:
         _ensure_artwork_previews_current(artwork)
     except Exception as exc:
@@ -1800,6 +1868,8 @@ def artwork_image(artwork_id: str):
 @app.get("/api/artworks/{artwork_id}/print-preview.png")
 def print_preview(artwork_id: str, overlay: bool = False):
     artwork = _load_artwork(artwork_id)
+    if _direct_artwork_is_blocked(artwork):
+        raise HTTPException(status_code=422, detail=artwork.composition_check.get("message") or "原图尚未通过紫色打印区检查。")
     version = _print_preview_version(artwork)
     preview_path = _ensure_print_preview(artwork, version, overlay)
     return FileResponse(
@@ -1817,6 +1887,8 @@ def update_artwork(artwork_id: str, body: dict[str, Any]):
 
 def _update_artwork(artwork_id, body):
     artwork = _load_artwork(artwork_id)
+    if artwork.render_mode == "direct":
+        raise HTTPException(status_code=409, detail="整幅直出使用原图构图，尺寸、位置等图层参数已锁定。")
     limits = {
         "scale": (10, 200),
         "rotation": (-180, 180),
@@ -1839,6 +1911,24 @@ def _update_artwork(artwork_id, body):
     return _public_artwork(artwork)
 
 
+@app.post("/api/artworks/{artwork_id}/direct-fit")
+def direct_fit_artwork(artwork_id: str):
+    with _print_preview_lock(artwork_id):
+        artwork = _load_artwork(artwork_id)
+        if artwork.source_type != "generated":
+            raise HTTPException(status_code=409, detail="用原图直接合成仅适用于生图作品。")
+        try:
+            if artwork.render_mode != "direct" or _direct_artwork_is_blocked(artwork):
+                with Image.open(artwork.image_path) as source:
+                    artwork.composition_check = validate_direct_artwork(source)
+                artwork.render_mode = "direct"
+            _ensure_artwork_previews_unlocked(artwork)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _save_artwork(artwork)
+        return _public_artwork(artwork)
+
+
 @app.post("/api/generations")
 def create_generation(body: dict[str, Any]):
     prompt = str(body.get("prompt", "")).strip()
@@ -1846,6 +1936,9 @@ def create_generation(body: dict[str, Any]):
         raise HTTPException(status_code=400, detail="请填写图案提示词。")
     profile_id = str(body.get("profile_id", ""))
     profile = _profile(profile_id)
+    output_size = direct_generation_size(profile.provider_type, profile.model)
+    if output_size is None:
+        raise HTTPException(status_code=422, detail="当前模型尚未支持接近 1:2 的整幅直出尺寸，请选择 Seedream v5 Pro 或 Hy Image 3.5。")
     api_key = _get_api_key(profile.profile_id)
     if not api_key:
         raise HTTPException(status_code=400, detail="此模型配置尚未保存 API Key。")
@@ -1853,7 +1946,10 @@ def create_generation(body: dict[str, Any]):
     placement = body.get("placement")
     if style not in STYLE_OPTIONS or placement not in PLACEMENT_OPTIONS:
         raise HTTPException(status_code=400, detail="绘画方式或构图区域不受支持。")
-    clean_body = {"prompt": prompt, "style": style, "placement": placement}
+    clean_body = {
+        "prompt": prompt, "style": style, "placement": placement,
+        "enriched_prompt": _direct_prompt(prompt, style, placement, profile.model), "output_size": output_size,
+    }
     job_id = uuid.uuid4().hex
     job = {
         "job_id": job_id,
@@ -1926,7 +2022,7 @@ def preview_image(artwork_id: str, index: int):
         _ensure_artwork_previews_current(artwork)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    image_path = _artwork_folder(artwork_id) / "previews" / f"scene_{index:02d}.png"
+    image_path = _scene_preview_dir(artwork_id, artwork.render_mode) / f"scene_{index:02d}.png"
     if not image_path.is_file():
         raise HTTPException(status_code=404, detail="这张场景预览尚未生成。")
     return FileResponse(
@@ -1937,6 +2033,7 @@ def preview_image(artwork_id: str, index: int):
 
 
 def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
+    _require_composition_pass(artwork)
     if artwork.source_type == "customer_upload" and artwork.validation_status != "passed":
         raise ValueError("客户来图未通过黄色安全区校验，禁止导出生产文件。")
     with Image.open(artwork.image_path) as source:
@@ -1951,7 +2048,7 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
     export_folder = export_root / (uuid.uuid4().hex if ACCOUNT.get() else product_id)
     export_folder.mkdir(parents=True, exist_ok=True)
     _ensure_artwork_previews_current(artwork)
-    preview_dir = _artwork_folder(artwork.artwork_id) / "previews"
+    preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
     production_path = export_folder / f"{product_id}_print.tif"
     production.save(production_path, format="TIFF", dpi=(PRINT_DPI, PRINT_DPI), compression="tiff_lzw")
     production.save(export_folder / f"{product_id}_print_check.png", format="PNG")
@@ -1977,6 +2074,8 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
         "model_config": profile_data,
         "source_type": artwork.source_type,
         "validation_status": artwork.validation_status,
+        "render_mode": artwork.render_mode,
+        "composition_check": artwork.composition_check,
         "customer_intake_id": artwork.customer_intake_id,
         "repair_cost_rmb": artwork.repair_cost_rmb,
         "repair_model_config": repair_model_data,

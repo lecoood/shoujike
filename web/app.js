@@ -13,8 +13,13 @@ const state = {
   pollingJobs: false,
   draftTimer: null,
   transformTimer: null,
+  convertingArtworkId: null,
+  exporting: false,
 };
 const $ = (id) => document.getElementById(id);
+const unsupportedDirectModelMessage = "此模型暂不支持接近 1:2 的直接生图。请选择 Seedream v5 Pro 或 Hy Image 3.5。";
+const printAreaGuidance = $("print-area-guidance").textContent;
+const transformFields = ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"];
 
 async function api(path, options = {}) {
   const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
@@ -79,6 +84,7 @@ async function effectivePrompt() {
       prompt: $("prompt").value.trim(),
       style: $("style").value,
       placement: $("placement").value,
+      profile_id: selectedModel?.profile_id || "",
       model: selectedModel?.model || "",
     }),
   });
@@ -123,6 +129,15 @@ function fillModelPicker() {
   const active = state.profiles.find((profile) => profile.profile_id === picker.value);
   $("stat-model").textContent = active?.model || "尚未配置";
   $("stat-provider").textContent = active ? providerLabel(active.provider_type) : "配置模型后开始生成";
+  updateDirectModelNote();
+}
+
+function updateDirectModelNote() {
+  const profile = state.profiles.find((item) => item.profile_id === $("profile").value);
+  const unsupported = profile?.direct_mode_available === false;
+  const note = $("direct-model-note");
+  note.classList.toggle("hidden", !unsupported);
+  note.textContent = unsupported ? unsupportedDirectModelMessage : "";
 }
 
 function providerLabel(providerType) {
@@ -423,6 +438,28 @@ function updateArtworkStats() {
   $("artwork-list-count").textContent = `${count} 幅作品`;
 }
 
+function isDirectArtwork(artwork) {
+  return artwork?.render_mode === "direct";
+}
+
+function compositionBlocksDelivery(artwork) {
+  return isDirectArtwork(artwork) && artwork.composition_check?.status !== "passed";
+}
+
+function compositionIssue(artwork) {
+  return artwork.composition_check?.message || "主体构图尚未通过检查。";
+}
+
+function canConvertArtwork(artwork) {
+  return Boolean(artwork) && !isDirectArtwork(artwork) &&
+    (artwork.source_type || "generated") === "generated" && !retrievalOnly();
+}
+
+function printArtworkUrl(artwork) {
+  if (compositionBlocksDelivery(artwork)) return artwork.image_url;
+  return `/api/artworks/${artwork.artwork_id}/print-preview.png?v=${encodeURIComponent(artwork.print_preview_version || "")}`;
+}
+
 function getSceneUrl(artwork, index) {
   const scene = artwork?.previews?.find((item) => item.index === index);
   return scene?.ready ? scene.url : `/api/scenes/${index}.png`;
@@ -430,6 +467,14 @@ function getSceneUrl(artwork, index) {
 
 function renderSceneGrid() {
   const grid = $("scene-grid");
+  const blocked = compositionBlocksDelivery(state.selectedArtwork);
+  grid.classList.toggle("hidden", blocked);
+  $("scene-heading").classList.toggle("hidden", blocked);
+  $("render-all").disabled = !state.selectedArtwork || blocked || retrievalOnly();
+  if (blocked) {
+    grid.replaceChildren();
+    return;
+  }
   grid.innerHTML = Array.from({ length: 8 }, (_, offset) => {
     const index = offset + 1;
     const scene = state.template?.scenes?.[offset];
@@ -444,10 +489,10 @@ function renderSceneGrid() {
   grid.querySelectorAll(".scene-card").forEach((card) => {
     card.addEventListener("click", () => openScene(Number(card.dataset.scene)));
   });
-  $("render-all").disabled = !state.selectedArtwork || retrievalOnly();
 }
 
 function openScene(index) {
+  if (compositionBlocksDelivery(state.selectedArtwork)) return;
   state.openSceneIndex = index;
   const url = getSceneUrl(state.selectedArtwork, index);
   $("scene-large").src = url;
@@ -460,14 +505,16 @@ function openScene(index) {
 }
 
 function openPrintArtwork() {
-  if (!state.selectedArtwork) return;
+  const artwork = state.selectedArtwork;
+  if (!artwork) return;
   state.openSceneIndex = 0;
-  const version = encodeURIComponent(state.selectedArtwork.print_preview_version || "");
-  $("scene-large").src = `/api/artworks/${state.selectedArtwork.artwork_id}/print-preview.png?v=${version}`;
+  const blocked = compositionBlocksDelivery(artwork);
+  $("scene-large").src = printArtworkUrl(artwork);
   const overlay = $("scene-large-overlay");
-  overlay.classList.toggle("hidden", !$("show-template").checked);
+  overlay.classList.toggle("hidden", blocked || !$("show-template").checked);
   if (!overlay.classList.contains("hidden")) overlay.src = "/api/template/overlay.png";
-  $("scene-caption").textContent = `印刷画布预览 · ${state.template.width_px} × ${state.template.height_px} px · ${state.template.dpi} DPI`;
+  $("scene-caption").textContent = blocked ? "模型返回的原图" :
+    `印刷画布预览 · ${state.template.width_px} × ${state.template.height_px} px · ${state.template.dpi} DPI`;
   $("rerender-scene").classList.add("hidden");
   $("scene-dialog").showModal();
 }
@@ -475,31 +522,45 @@ function openPrintArtwork() {
 function renderSelectedArtwork() {
   const artwork = state.selectedArtwork;
   const hasArtwork = Boolean(artwork);
+  const direct = isDirectArtwork(artwork);
+  const blocked = compositionBlocksDelivery(artwork);
+  const originalLabel = blocked ? "模型返回的原图，点击放大查看" : "生产画布图案预览，点击放大查看";
+  $("print-art").alt = originalLabel;
+  $("print-art").title = originalLabel;
   $("canvas-placeholder").classList.toggle("hidden", hasArtwork);
   $("print-art").classList.toggle("hidden", !hasArtwork);
+  $("canvas-caption").classList.toggle("hidden", blocked);
+  $("canvas-stage").querySelectorAll(".canvas-dim").forEach((dimension) => dimension.classList.toggle("hidden", blocked));
+  $("show-template").disabled = blocked;
+  const guidance = $("print-area-guidance");
+  guidance.classList.toggle("error", blocked);
+  guidance.textContent = blocked ? `${compositionIssue(artwork)} 原图已保存，暂停合成与导出。` : printAreaGuidance;
   if (hasArtwork) {
-    $("print-art").src = `/api/artworks/${artwork.artwork_id}/print-preview.png?v=${encodeURIComponent(artwork.print_preview_version || "")}`;
+    $("print-art").src = printArtworkUrl(artwork);
     $("selected-title").textContent = artwork.title || "未命名作品";
     $("selected-date").textContent = new Date(artwork.created_at).toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" });
-    $("selected-thumb").innerHTML = `<img src="${artwork.image_url}" alt="">`;
-    $("scale").value = artwork.scale;
-    $("scale-output").value = `${artwork.scale}%`;
-    $("opacity").value = artwork.opacity;
-    $("opacity-output").value = `${artwork.opacity}%`;
-    $("rotation").value = artwork.rotation;
-    $("x-offset").value = artwork.x_offset;
-    $("y-offset").value = artwork.y_offset;
-    $("visible").checked = artwork.visible;
+    $("selected-thumb").innerHTML = `<img src="${escapeHtml(artwork.image_url)}" alt="">`;
+    $("scale").value = direct ? 100 : artwork.scale;
+    $("scale-output").value = `${$("scale").value}%`;
+    $("opacity").value = direct ? 100 : artwork.opacity;
+    $("opacity-output").value = `${$("opacity").value}%`;
+    $("rotation").value = direct ? 0 : artwork.rotation;
+    $("x-offset").value = direct ? 0 : artwork.x_offset;
+    $("y-offset").value = direct ? 0 : artwork.y_offset;
+    $("visible").checked = direct || artwork.visible;
   } else {
     $("selected-title").textContent = "尚未选择作品";
     $("selected-date").textContent = "图案图层";
     $("selected-thumb").innerHTML = "<span>✦</span>";
     $("print-art").removeAttribute("src");
   }
-  ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"].forEach((id) => { $(id).disabled = !hasArtwork || retrievalOnly(); });
-  $("reuse-work").disabled = !hasArtwork || retrievalOnly();
-  $("open-delivery").disabled = !hasArtwork;
-  $("render-all").disabled = !hasArtwork;
+  $("direct-artwork-note").classList.toggle("hidden", !direct);
+  transformFields.forEach((id) => { $(id).disabled = !hasArtwork || direct || retrievalOnly(); });
+  $("use-direct-fit").classList.toggle("hidden", !canConvertArtwork(artwork));
+  $("use-direct-fit").disabled = Boolean(state.convertingArtworkId);
+  $("reuse-work").disabled = !hasArtwork || blocked || retrievalOnly();
+  $("open-delivery").disabled = !hasArtwork || blocked;
+  showTemplateOverlay();
   renderSceneGrid();
 }
 
@@ -508,18 +569,22 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
   try {
     let artwork = state.artworks.find((item) => item.artwork_id === artworkId)
       || await api(`/api/artworks/${encodeURIComponent(artworkId)}`);
-    if (!retrievalOnly() && artwork.preview_renderer_version !== state.template?.renderer_version) {
+    const expectedVersion = artwork.expected_preview_renderer_version ?? state.template?.renderer_version;
+    if (!retrievalOnly() && !compositionBlocksDelivery(artwork) && artwork.preview_renderer_version !== expectedVersion) {
       setMessage("design-message", "正在用新的主体安全规则更新这张作品的画布和 8 张预览，不会重新调用模型…");
       artwork = await api(`/api/artworks/${encodeURIComponent(artworkId)}/previews`, { method: "POST", body: "{}" });
       state.artworks = state.artworks.map((item) => item.artwork_id === artwork.artwork_id ? artwork : item);
     }
     state.selectedArtwork = artwork;
+    setMessage("direct-fit-message", "");
+    $("direct-fit-message").classList.add("hidden");
     renderSelectedArtwork();
     if (restorePrompt && !retrievalOnly()) {
       $("prompt").value = state.selectedArtwork.prompt;
       $("style").value = state.selectedArtwork.style;
       $("placement").value = state.selectedArtwork.placement;
       $("profile").value = state.selectedArtwork.profile_id;
+      updateDirectModelNote();
       saveDraft();
     }
   } catch (error) {
@@ -527,12 +592,41 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
   }
 }
 
+async function useSavedOriginalForDirectFit() {
+  const artwork = state.selectedArtwork;
+  if (!canConvertArtwork(artwork) || state.convertingArtworkId) return;
+  state.convertingArtworkId = artwork.artwork_id;
+  $("use-direct-fit").disabled = true;
+  setMessage("direct-fit-message", "正在检查原图的比例和主体范围…");
+  try {
+    const converted = await api(`/api/artworks/${encodeURIComponent(artwork.artwork_id)}/direct-fit`, { method: "POST" });
+    state.artworks = state.artworks.map((item) => item.artwork_id === converted.artwork_id ? converted : item);
+    if (state.selectedArtwork?.artwork_id === converted.artwork_id) {
+      state.selectedArtwork = converted;
+      setMessage("direct-fit-message", "");
+      $("direct-fit-message").classList.add("hidden");
+      renderSelectedArtwork();
+    }
+    fillDeliverySelect();
+    showToast("原图通过构图检查，已更新直接合成预览。");
+  } catch (error) {
+    if (state.selectedArtwork?.artwork_id === artwork.artwork_id) {
+      setMessage("direct-fit-message", error.message, "error");
+    }
+  } finally {
+    state.convertingArtworkId = null;
+    $("use-direct-fit").disabled = false;
+  }
+}
+
 function scheduleTransformSave() {
-  if (!state.selectedArtwork) return;
+  const artwork = state.selectedArtwork;
+  if (!artwork || isDirectArtwork(artwork)) return;
   $("scale-output").value = `${$("scale").value}%`;
   $("opacity-output").value = `${$("opacity").value}%`;
   window.clearTimeout(state.transformTimer);
   state.transformTimer = window.setTimeout(async () => {
+    if (state.selectedArtwork !== artwork) return;
     const body = {
       visible: $("visible").checked,
       scale: Number($("scale").value),
@@ -542,40 +636,49 @@ function scheduleTransformSave() {
       y_offset: Number($("y-offset").value),
     };
     try {
-      state.selectedArtwork = await api(`/api/artworks/${state.selectedArtwork.artwork_id}`, { method: "PUT", body: JSON.stringify(body) });
-      state.artworks = state.artworks.map((artwork) => artwork.artwork_id === state.selectedArtwork.artwork_id ? state.selectedArtwork : artwork);
-      renderSelectedArtwork();
+      const updated = await api(`/api/artworks/${artwork.artwork_id}`, { method: "PUT", body: JSON.stringify(body) });
+      if (state.selectedArtwork === artwork) {
+        state.selectedArtwork = updated;
+        state.artworks = state.artworks.map((item) => item.artwork_id === updated.artwork_id ? updated : item);
+        renderSelectedArtwork();
+      }
     } catch (error) {
-      setMessage("design-message", error.message, "error");
+      if (state.selectedArtwork === artwork) setMessage("design-message", error.message, "error");
     }
   }, 250);
 }
 
 async function renderPreviews() {
-  if (!state.selectedArtwork) return;
+  const artwork = state.selectedArtwork;
+  if (!artwork || compositionBlocksDelivery(artwork) || retrievalOnly()) return;
   const button = $("render-all");
   button.disabled = true;
   button.textContent = "正在合成…";
   try {
-    state.selectedArtwork = await api(`/api/artworks/${state.selectedArtwork.artwork_id}/previews`, { method: "POST", body: "{}" });
-    state.artworks = state.artworks.map((artwork) => artwork.artwork_id === state.selectedArtwork.artwork_id ? state.selectedArtwork : artwork);
+    const updated = await api(`/api/artworks/${artwork.artwork_id}/previews`, { method: "POST", body: "{}" });
+    if (state.selectedArtwork !== artwork) return;
+    state.selectedArtwork = updated;
+    state.artworks = state.artworks.map((item) => item.artwork_id === updated.artwork_id ? updated : item);
     renderSelectedArtwork();
     showToast("8 张场景预览已更新");
   } catch (error) {
     setMessage("design-message", error.message, "error");
   } finally {
     button.textContent = "重新渲染 8 张";
-    button.disabled = !state.selectedArtwork;
+    button.disabled = !state.selectedArtwork || compositionBlocksDelivery(state.selectedArtwork) || retrievalOnly();
   }
 }
 
 async function renderOneScene(index) {
-  if (!state.selectedArtwork) return;
+  const artwork = state.selectedArtwork;
+  if (!artwork || compositionBlocksDelivery(artwork) || retrievalOnly()) return;
   const card = document.querySelector(`.scene-card[data-scene="${index}"]`);
   if (card) card.classList.add("rendering");
   try {
-    state.selectedArtwork = await api(`/api/artworks/${state.selectedArtwork.artwork_id}/previews/${index}`, { method: "POST", body: "{}" });
-    state.artworks = state.artworks.map((artwork) => artwork.artwork_id === state.selectedArtwork.artwork_id ? state.selectedArtwork : artwork);
+    const updated = await api(`/api/artworks/${artwork.artwork_id}/previews/${index}`, { method: "POST", body: "{}" });
+    if (state.selectedArtwork !== artwork) return;
+    state.selectedArtwork = updated;
+    state.artworks = state.artworks.map((item) => item.artwork_id === updated.artwork_id ? updated : item);
     renderSelectedArtwork();
     if ($("scene-dialog").open && state.openSceneIndex === index) {
       const url = getSceneUrl(state.selectedArtwork, index);
@@ -592,6 +695,7 @@ function generationStatusLabel(job) {
   if (job.status === "cancelled") return "已取消";
   if (job.status === "queued") return "\u6392\u961f\u4e2d";
   if (job.status === "succeeded") return "\u5df2\u5b8c\u6210";
+  if (job.status === "failed" && job.artwork_id && job.job_type !== "customer_image") return "原图已保存";
   if (job.status === "failed") return "\u5931\u8d25";
   const stages = {
     segmenting: "\u8bc6\u522b\u4e3b\u4f53",
@@ -600,6 +704,7 @@ function generationStatusLabel(job) {
     rendering_previews: "\u751f\u6210\u5370\u5237\u7a3f\u4e0e\u573a\u666f\u56fe",
   };
   if (job.job_type === "customer_image") return stages[job.stage] || "\u6765\u56fe\u5904\u7406\u4e2d";
+  if (job.stage === "checking_composition") return "检查主体构图";
   if (job.stage === "rendering_previews") return "\u5408\u6210\u573a\u666f";
   return "\u6b63\u5728\u751f\u56fe";
 }
@@ -619,7 +724,7 @@ function renderGenerationJobs() {
     const validation = customer && job.validation && Object.keys(job.validation).length
       ? `<div class="job-cost">\u5b89\u5168\u533a\u5916\u4e3b\u4f53 ${((Number(job.validation.outside_safe_ratio) || 0) * 100).toFixed(2)}% \u00b7 \u5c3a\u5bf8${job.validation.within_size_cap ? "\u901a\u8fc7" : "\u672a\u901a\u8fc7"}</div>`
       : "";
-    const openArtwork = job.status === "succeeded" && job.artwork_id
+    const openArtwork = terminal && job.artwork_id
       ? `<button class="button-secondary small-button" data-open-generated-artwork="${escapeHtml(job.artwork_id)}">\u6253\u5f00\u4f5c\u54c1</button>`
       : "";
     const openRecord = customer && job.intake_id
@@ -655,6 +760,10 @@ async function applyGenerationUpdate(job) {
   if ((!previous || previous.status !== "succeeded") && job.status === "succeeded") {
     await loadArtworks();
     showToast(job.job_type === "customer_image" ? "\u5ba2\u6237\u6765\u56fe\u5df2\u901a\u8fc7\u6821\u9a8c\u5e76\u4fdd\u5b58\u5230\u4f5c\u54c1\u5217\u8868" : "\u56fe\u6848\u5df2\u751f\u6210\u5e76\u4fdd\u5b58\u5230\u4f5c\u54c1\u5217\u8868");
+  }
+  if (previous?.status !== "failed" && job.status === "failed" && job.artwork_id && job.job_type !== "customer_image") {
+    await loadArtworks();
+    showToast("原图已保存到作品列表，请查看构图检查结果。");
   }
   if ((!previous || previous.status !== "failed") && job.status === "failed" && job.job_type === "customer_image") {
     setMessage("customer-image-message", `\u6765\u56fe\u5904\u7406\u5931\u8d25\uff0c\u539f\u56fe\u4e0e\u68c0\u67e5\u8bb0\u5f55\u5df2\u4fdd\u7559\u3002${job.message || ""}`, "error");
@@ -706,6 +815,11 @@ async function createGeneration() {
     setScreen("models");
     return;
   }
+  if (state.profiles.find((profile) => profile.profile_id === body.profile_id)?.direct_mode_available === false) {
+    setMessage("design-message", unsupportedDirectModelMessage, "error");
+    $("profile").focus();
+    return;
+  }
   const button = $("generate");
   button.disabled = true;
   setMessage("design-message", "图片生成可能需要一段时间，作品会保存在本机。" );
@@ -744,11 +858,12 @@ function renderArtworks() {
   const grid = $("artwork-grid");
   grid.innerHTML = visible.map((artwork) => `
     <article class="artwork-card">
-      <img class="art-thumb" src="${artwork.image_url}" alt="${escapeHtml(artwork.title)}" data-open-artwork="${escapeHtml(artwork.artwork_id)}">
+      <img class="art-thumb" src="${escapeHtml(artwork.image_url)}" alt="${escapeHtml(artwork.title)}" data-open-artwork="${escapeHtml(artwork.artwork_id)}">
       <div class="art-body"><h3>${escapeHtml(artwork.title || "未命名作品")}</h3>
         <p>${escapeHtml(artwork.prompt)}</p>
         <div class="art-meta"><span>${escapeHtml(artwork.model)}</span><span>${escapeHtml(new Date(artwork.created_at).toLocaleDateString("zh-CN"))}</span></div>
-        <div class="art-actions"><button class="button-secondary" data-open-artwork="${escapeHtml(artwork.artwork_id)}">打开作品</button>${retrievalOnly() ? "" : `<button class="button-primary" data-reuse-artwork="${escapeHtml(artwork.artwork_id)}">复用并渲染</button>`}</div>
+        ${compositionBlocksDelivery(artwork) ? `<p class="form-message error">${escapeHtml(compositionIssue(artwork))}</p>` : ""}
+        <div class="art-actions"><button class="button-secondary" data-open-artwork="${escapeHtml(artwork.artwork_id)}">打开作品</button>${retrievalOnly() || compositionBlocksDelivery(artwork) ? "" : `<button class="button-primary" data-reuse-artwork="${escapeHtml(artwork.artwork_id)}">复用并渲染</button>`}</div>
       </div>
     </article>`).join("");
   $("artwork-empty").classList.toggle("hidden", visible.length > 0);
@@ -767,19 +882,35 @@ function renderArtworks() {
 function fillDeliverySelect() {
   const select = $("delivery-artwork");
   const current = state.selectedArtwork?.artwork_id || select.value;
-  select.innerHTML = '<option value="">选择已保存作品</option>' + state.artworks.map((artwork) => `<option value="${escapeHtml(artwork.artwork_id)}">${escapeHtml(artwork.title)} · ${escapeHtml(artwork.model)}</option>`).join("");
+  select.innerHTML = '<option value="">选择已保存作品</option>' + state.artworks.map((artwork) => (
+    `<option value="${escapeHtml(artwork.artwork_id)}">${escapeHtml(artwork.title)} · ${escapeHtml(artwork.model)}${compositionBlocksDelivery(artwork) ? " · 暂停导出" : ""}</option>`
+  )).join("");
   if (state.artworks.some((artwork) => artwork.artwork_id === current)) select.value = current;
+  updateDeliveryAvailability();
+}
+
+function updateDeliveryAvailability() {
+  const artwork = state.artworks.find((item) => item.artwork_id === $("delivery-artwork").value);
+  const blocked = compositionBlocksDelivery(artwork);
+  const message = $("delivery-composition-message");
+  message.textContent = blocked ? compositionIssue(artwork) : "";
+  message.classList.toggle("hidden", !blocked);
+  $("export-button").disabled = blocked || state.exporting;
 }
 
 async function exportArtwork() {
+  if (state.exporting) return;
   const artworkId = $("delivery-artwork").value;
   const productId = $("product-id").value.trim();
   if (!artworkId || !productId) {
     setMessage("delivery-message", "请选择作品并填写商品 ID。", "error");
     return;
   }
+  const artwork = state.artworks.find((item) => item.artwork_id === artworkId);
+  if (compositionBlocksDelivery(artwork)) return;
   const button = $("export-button");
-  button.disabled = true;
+  state.exporting = true;
+  updateDeliveryAvailability();
   button.textContent = "正在准备交付文件…";
   setMessage("delivery-message", "正在检查场景预览并打包文件…");
   try {
@@ -789,20 +920,22 @@ async function exportArtwork() {
   } catch (error) {
     setMessage("delivery-message", error.message, "error");
   } finally {
-    button.disabled = false;
+    state.exporting = false;
+    updateDeliveryAvailability();
     button.textContent = "打包并下载";
   }
 }
 
 function showTemplateOverlay() {
-  $("print-overlay").classList.toggle("hidden", !$("show-template").checked || !state.selectedArtwork);
-  if ($("show-template").checked && state.selectedArtwork) {
+  const show = $("show-template").checked && Boolean(state.selectedArtwork) && !compositionBlocksDelivery(state.selectedArtwork);
+  $("print-overlay").classList.toggle("hidden", !show);
+  if (show) {
     $("print-overlay").src = "/api/template/overlay.png";
   }
   if ($("scene-dialog").open && state.openSceneIndex === 0) {
     const zoomOverlay = $("scene-large-overlay");
-    zoomOverlay.classList.toggle("hidden", !$("show-template").checked);
-    if (!zoomOverlay.classList.contains("hidden")) zoomOverlay.src = "/api/template/overlay.png";
+    zoomOverlay.classList.toggle("hidden", !show);
+    if (show) zoomOverlay.src = "/api/template/overlay.png";
   }
 }
 
@@ -850,7 +983,7 @@ async function initialize() {
 }
 
 document.querySelectorAll(".nav-item").forEach((button) => button.addEventListener("click", () => setScreen(button.dataset.screen)));
-$("new-work").addEventListener("click", () => { state.selectedArtwork = null; renderSelectedArtwork(); $("prompt").value = ""; setScreen("design"); saveDraft(); });
+$("new-work").addEventListener("click", () => { state.selectedArtwork = null; $("direct-fit-message").classList.add("hidden"); renderSelectedArtwork(); $("prompt").value = ""; setScreen("design"); saveDraft(); });
 $("new-work-from-list").addEventListener("click", () => $("new-work").click());
 $("empty-create").addEventListener("click", () => $("new-work").click());
 $("add-profile").addEventListener("click", () => { clearProfileForm(); onProviderTypeChanged(); $("profile-name").focus(); });
@@ -865,10 +998,12 @@ $("process-customer-image").addEventListener("click", submitCustomerImage);
 $("generate").addEventListener("click", createGeneration);
 $("render-all").addEventListener("click", renderPreviews);
 $("reuse-work").addEventListener("click", renderPreviews);
+$("use-direct-fit").addEventListener("click", useSavedOriginalForDirectFit);
 $("open-delivery").addEventListener("click", () => { fillDeliverySelect(); $("delivery-artwork").value = state.selectedArtwork?.artwork_id || ""; setScreen("delivery"); });
 $("export-button").addEventListener("click", exportArtwork);
 $("artwork-search").addEventListener("input", renderArtworks);
 $("delivery-artwork").addEventListener("change", () => {
+  updateDeliveryAvailability();
   const id = $("delivery-artwork").value;
   if (id) selectArtwork(id, { restorePrompt: false });
 });
@@ -888,7 +1023,7 @@ $("scene-dialog").addEventListener("click", (event) => { if (event.target === $(
 $("prompt-dialog").addEventListener("click", (event) => { if (event.target === $("prompt-dialog")) $("prompt-dialog").close(); });
 ["prompt", "style", "placement", "profile"].forEach((id) => $(id).addEventListener("input", saveDraft));
 ["prompt", "style", "placement"].forEach((id) => $(id).addEventListener("change", saveDraft));
-$("profile").addEventListener("change", () => { saveDraft(); activateSelectedProfile(); });
-["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"].forEach((id) => $(id).addEventListener("input", scheduleTransformSave));
+$("profile").addEventListener("change", () => { updateDirectModelNote(); saveDraft(); activateSelectedProfile(); });
+transformFields.forEach((id) => $(id).addEventListener("input", scheduleTransformSave));
 ["rotation", "x-offset", "y-offset", "visible"].forEach((id) => $(id).addEventListener("change", scheduleTransformSave));
 initialize();

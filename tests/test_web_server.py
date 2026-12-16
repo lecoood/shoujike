@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import requests
 import uvicorn
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import web_server
 
@@ -97,6 +97,17 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def wait_for_generation(self, job_id):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            response = self.request("GET", f"/api/generations/{job_id}")
+            self.assertEqual(response.status_code, 200, response.text)
+            job = response.json()
+            if job["status"] in {"succeeded", "failed"}:
+                return job
+            time.sleep(0.1)
+        self.fail(f"Generation did not finish: {job_id}")
+
     def test_local_workbench_serves_template_and_rejects_non_local_host(self):
         page = self.request("GET", "/")
         self.assertEqual(page.status_code, 200)
@@ -112,7 +123,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertIn("设置 → 下载内容", page.text)
         self.assertIn("下载前询问每个文件的保存位置", page.text)
         self.assertIn("无法读取或更改 Chrome 的下载目录", page.text)
-        self.assertIn("自动搭配", page.text)
+        self.assertIn("用原图直接合成", page.text)
         template = self.request("GET", "/api/templates").json()
         self.assertEqual((template["width_px"], template["height_px"], template["dpi"]), (1618, 3289, 500))
         self.assertEqual(template["composition_canvas"], {"width_px": 1132, "height_px": 2264, "aspect_ratio": "1:2"})
@@ -257,11 +268,15 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         cookie = {web_server.SESSION_COOKIE: store.login("member@example.test", "example-password-123", "tests")}
         headers = {"Origin": self.base_url}
 
-        def mocked_image(*_args, report_cost):
+        def mocked_image(*_args, report_cost, output_size):
+            self.assertEqual(output_size, "1504x3008")
             report_cost(0.5)
             return Image.new("RGBA", (64, 128), "red")
 
-        with patch.object(web_server, "generate_image", side_effect=mocked_image):
+        with (
+            patch.object(web_server, "generate_image", side_effect=mocked_image) as generate,
+            patch.object(web_server, "validate_direct_artwork", return_value={"status": "passed", "message": ""}),
+        ):
             response = self.request("POST", "/api/generations", headers=headers, cookies=cookie,
                                     json={"prompt": "blue circle", "profile_id": profile_id,
                                           "style": web_server.STYLE_OPTIONS[0], "placement": "满版"})
@@ -275,6 +290,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 time.sleep(0.1)
             self.assertEqual(job["status"], "succeeded", job)
             self.assertFalse(job["preview_errors"], job)
+            generate.assert_called_once()
         usage = store.member_usage(member["id"])
         self.assertEqual(usage["spent_rmb"], 0.5)
         self.assertEqual(usage["charges"][0]["state"], "actual")
@@ -402,29 +418,35 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                     self.assertEqual(store.members()[0]["email"], "member@example.test")
 
     def test_prompt_preview_uses_the_shared_camera_safe_prompt_builder(self):
+        self.save_seedream_profile()
+        fields = {
+            "prompt": "主体放在画面上方",
+            "style": "平面插画",
+            "placement": "满版",
+            "profile_id": "seedream-test",
+        }
         response = self.request(
             "POST",
             "/api/prompt-preview",
-            json={
-                "prompt": "主体放在画面上方",
-                "style": "平面插画",
-                "placement": "满版",
-                "model": "seedream-image-v5.0-pro",
-            },
+            json=fields,
         )
         self.assertEqual(response.status_code, 200, response.text)
         prompt = response.json()["prompt"]
-        self.assertTrue(prompt.startswith("主体放在画面上方\n"))
+        self.assertIn(fields["prompt"], prompt)
         self.assertIn("1132 × 2264 px", prompt)
-        self.assertIn("主体完整留在黄色安全框内", prompt)
-        self.assertIn("宽≤画布70%、高≤35%", prompt)
-        self.assertIn("顶部35%仅放背景、纹理和非关键装饰", prompt)
-        self.assertIn("背景铺满边缘，不裁主体", prompt)
-        self.assertIn("即使指定大特写或上方构图", prompt)
-        self.assertTrue(prompt.endswith("当前模型：seedream-image-v5.0-pro"))
+        self.assertIn("紫色", prompt)
+        self.assertIn("黄色", prompt)
+        self.assertIn("35%", prompt)
+        self.assertIn("自动配色", prompt)
+        self.assertLessEqual(len(prompt), 600)
 
         invalid = self.request("POST", "/api/prompt-preview", json={"prompt": ""})
         self.assertEqual(invalid.status_code, 400)
+        long_fields = {**fields, "prompt": "圣诞树" * 210}
+        self.assertEqual(self.request("POST", "/api/prompt-preview", json=long_fields).status_code, 422)
+        with patch.object(web_server, "generate_image") as generate:
+            self.assertEqual(self.request("POST", "/api/generations", json=long_fields).status_code, 422)
+        generate.assert_not_called()
 
     def test_public_host_can_be_explicitly_enabled_and_origin_must_match(self):
         with patch.dict(os.environ, {
@@ -696,94 +718,210 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         disk_text = settings_path.read_text(encoding="utf-8")
         self.assertNotIn("api_key", disk_text)
 
-    def test_generation_preview_transform_and_delivery_share_saved_artwork(self):
+    def test_direct_preview_and_delivery_share_uncropped_saved_artwork(self):
         self.save_seedream_profile()
         generated = Image.new("RGBA", (48, 96), (40, 95, 180, 255))
-        with patch.object(web_server, "generate_image", return_value=generated) as generate:
-            response = self.request(
-                "POST",
-                "/api/generations",
-                json={
-                    "prompt": "靛蓝与金色的天眼阶梯纹样",
-                    "profile_id": "seedream-test",
-                    "style": "细腻纹理",
-                    "placement": "满版",
-                    "palette": ["靛蓝", "金色"],
-                },
-            )
+        draw = ImageDraw.Draw(generated)
+        draw.line((0, 0, 47, 0), fill="red", width=2)
+        draw.line((0, 95, 47, 95), fill="black", width=2)
+        draw.line((0, 0, 0, 95), fill="yellow", width=2)
+        draw.line((47, 0, 47, 95), fill="green", width=2)
+        fields = {
+            "prompt": "靛蓝与金色的天眼阶梯纹样",
+            "profile_id": "seedream-test",
+            "style": "细腻纹理",
+            "placement": "满版",
+            "palette": ["靛蓝", "金色"],
+        }
+        prompt_preview = self.request("POST", "/api/prompt-preview", json=fields)
+        self.assertEqual(prompt_preview.status_code, 200, prompt_preview.text)
+        with (
+            patch.object(web_server, "generate_image", return_value=generated) as generate,
+            patch.object(web_server, "validate_direct_artwork", return_value={"status": "passed", "message": ""}) as validate,
+        ):
+            response = self.request("POST", "/api/generations", json=fields)
             self.assertEqual(response.status_code, 200, response.text)
-            job_id = response.json()["job_id"]
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                job = self.request("GET", f"/api/generations/{job_id}").json()
-                if job["status"] in {"succeeded", "failed"}:
-                    break
-                time.sleep(0.1)
+            job = self.wait_for_generation(response.json()["job_id"])
         self.assertEqual(job["status"], "succeeded", job)
         self.assertFalse(job["preview_errors"], job)
         generate.assert_called_once()
-        self.assertIn("配色策略", generate.call_args.args[4])
-        self.assertIn("按主体、风格和氛围自动配色", generate.call_args.args[4])
-        self.assertIn("主体完整留在黄色安全框内", generate.call_args.args[4])
-        self.assertIn("中心位于画布高度60%–75%", generate.call_args.args[4])
-        self.assertIn("背景铺满边缘，不裁主体", generate.call_args.args[4])
+        validate.assert_called_once()
+        self.assertEqual(generate.call_args.args[4], prompt_preview.json()["prompt"])
+        self.assertEqual(generate.call_args.kwargs["output_size"], "1504x3008")
         artwork_id = job["artwork_id"]
+        artwork_url = f"/api/artworks/{artwork_id}"
         artworks = self.request("GET", "/api/artworks").json()
         self.assertEqual(len(artworks), 1)
         self.assertEqual(artworks[0]["artwork_id"], artwork_id)
         self.assertEqual(artworks[0]["palette"], [])
+        self.assertEqual(artworks[0]["render_mode"], "direct")
+        self.assertEqual(artworks[0]["composition_check"]["status"], "passed")
         self.assertTrue(all(scene["ready"] for scene in artworks[0]["previews"]))
-        self.assertEqual(artworks[0]["preview_renderer_version"], web_server.RENDERER_VERSION)
-        stale_preview_path = web_server._artwork_folder(artwork_id) / "previews" / "scene_01.png"
-        previous_preview_mtime = stale_preview_path.stat().st_mtime_ns
-        web_server._preview_renderer_version_path(artwork_id).write_text("old-renderer", encoding="ascii")
-        migrated = self.request("GET", f"/api/artworks/{artwork_id}").json()
-        self.assertEqual(migrated["preview_renderer_version"], web_server.RENDERER_VERSION)
-        self.assertGreater(stale_preview_path.stat().st_mtime_ns, previous_preview_mtime)
-        self.assertTrue(all(scene["ready"] for scene in migrated["previews"]))
-        self.assertEqual(len(web_server._all_artworks()), 1)
-        generate.assert_called_once()
-        self.assertIn("?v=", artworks[0]["image_url"])
-        self.assertTrue(all("?v=" in scene["url"] for scene in artworks[0]["previews"]))
+        self.assertEqual(artworks[0]["preview_renderer_version"], web_server.DIRECT_RENDERER_VERSION)
+        self.assertEqual(artworks[0]["expected_preview_renderer_version"], web_server.DIRECT_RENDERER_VERSION)
+        web_server._preview_renderer_version_path(artwork_id, "direct").write_text("old-renderer", encoding="ascii")
+        refreshed = self.request("GET", artwork_url)
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        current = refreshed.json()
+        self.assertEqual(current["preview_renderer_version"], web_server.DIRECT_RENDERER_VERSION)
+        self.assertNotEqual(current["previews"][0]["version"], artworks[0]["previews"][0]["version"])
+        self.assertIn("?v=", current["image_url"])
+        self.assertTrue(all("?v=" in scene["url"] for scene in current["previews"]))
         first_print = self.request(
             "GET",
-            f"/api/artworks/{artwork_id}/print-preview.png?v={artworks[0]['print_preview_version']}",
+            f"{artwork_url}/print-preview.png?v={current['print_preview_version']}",
         )
         self.assertEqual(first_print.status_code, 200)
         self.assertEqual(first_print.headers.get("Cache-Control"), web_server.IMAGE_CACHE_CONTROL)
+        whole_image = generated.resize((1618, 3289), Image.Resampling.LANCZOS)
+        with Image.open(io.BytesIO(first_print.content)) as print_preview:
+            self.assertEqual(print_preview.size, whole_image.size)
+            self.assertTrue(print_preview.tobytes() == whole_image.tobytes(), "Print preview changed the original edges")
         artwork = web_server._load_artwork(artwork_id)
         first_version = web_server._print_preview_version(artwork)
         cached_path = web_server._ensure_print_preview(artwork, first_version)
         cached_mtime = cached_path.stat().st_mtime_ns
         second_print = self.request(
             "GET",
-            f"/api/artworks/{artwork_id}/print-preview.png?v={first_version}",
+            f"{artwork_url}/print-preview.png?v={first_version}",
         )
         self.assertEqual(second_print.status_code, 200)
         self.assertEqual(cached_path.stat().st_mtime_ns, cached_mtime)
-        self.assertEqual(self.request("GET", artworks[0]["image_url"]).headers.get("Cache-Control"), web_server.IMAGE_CACHE_CONTROL)
-        self.assertEqual(self.request("GET", artworks[0]["previews"][0]["url"]).headers.get("Cache-Control"), web_server.IMAGE_CACHE_CONTROL)
-        updated = self.request("PUT", f"/api/artworks/{artwork_id}", json={"scale": 125, "rotation": 12})
-        self.assertEqual(updated.status_code, 200, updated.text)
-        self.assertEqual(updated.json()["scale"], 125)
-        self.assertNotEqual(updated.json()["print_preview_version"], first_version)
-        changed_print = self.request(
-            "GET",
-            f"/api/artworks/{artwork_id}/print-preview.png?v={updated.json()['print_preview_version']}",
-        )
-        self.assertEqual(changed_print.status_code, 200)
-        self.assertNotEqual(web_server._ensure_print_preview(web_server._load_artwork(artwork_id), updated.json()["print_preview_version"]), cached_path)
-        image_response = self.request("GET", f"/api/artworks/{artwork_id}/previews/4.png")
-        with Image.open(io.BytesIO(image_response.content)) as image:
-            self.assertEqual(image.size, (1000, 1000))
-        export = self.request("POST", f"/api/artworks/{artwork_id}/export", json={"product_id": "CASE 001"})
+        self.assertEqual(self.request("GET", current["image_url"]).headers.get("Cache-Control"), web_server.IMAGE_CACHE_CONTROL)
+        self.assertEqual(self.request("GET", current["previews"][0]["url"]).headers.get("Cache-Control"), web_server.IMAGE_CACHE_CONTROL)
+        rejected = self.request("PUT", artwork_url, json={"scale": 125, "rotation": 12})
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        self.assertEqual(self.request("GET", artwork_url).json()["print_preview_version"], first_version)
+        export = self.request("POST", f"{artwork_url}/export", json={"product_id": "CASE 001"})
         self.assertEqual(export.status_code, 200, export.text)
         archive_response = self.request("GET", export.json()["download_url"])
         with zipfile.ZipFile(io.BytesIO(archive_response.content)) as archive:
             names = archive.namelist()
-            self.assertIn("CASE_001/CASE_001_print.tif", names)
             self.assertEqual(sum(name.endswith(".jpg") for name in names), 8)
             self.assertIn("CASE_001/delivery_manifest.json", names)
+            with Image.open(io.BytesIO(archive.read("CASE_001/CASE_001_print.tif"))) as production:
+                self.assertEqual(production.size, (1618, 3289))
+                self.assertEqual(production.info["dpi"], (500, 500))
+                self.assertTrue(production.tobytes() == whole_image.tobytes(), "Print export diverged from the preview")
+            for index, scene in enumerate(current["previews"], 1):
+                preview = self.request("GET", scene["url"])
+                self.assertEqual(preview.status_code, 200, preview.text)
+                with Image.open(io.BytesIO(preview.content)) as image:
+                    self.assertEqual(image.size, (1000, 1000))
+                    expected_jpg = io.BytesIO()
+                    image.convert("RGB").save(expected_jpg, format="JPEG", quality=95)
+                self.assertTrue(
+                    archive.read(f"CASE_001/CASE_001_scene_{index:02d}.jpg") == expected_jpg.getvalue(),
+                    f"Scene {index} export diverged from the preview",
+                )
+
+    def test_unsupported_direct_model_is_rejected_before_queuing(self):
+        self.save_seedream_profile()
+        data = web_server.load_json(web_server.SETTINGS_PATH, {})
+        data["profiles"][0].update(provider_type="tokenhub_kling", model="kling-image-v3-omni")
+        web_server.save_json(web_server.SETTINGS_PATH, data)
+        profile = self.request("GET", "/api/models").json()["profiles"][0]
+        self.assertFalse(profile["direct_mode_available"])
+        self.assertTrue(profile["has_api_key"])
+        with patch.object(web_server, "generate_image") as generate:
+            response = self.request("POST", "/api/generations", json={
+                "prompt": "赛车", "profile_id": "seedream-test", "style": "细腻纹理", "placement": "满版",
+            })
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertIn("1:2", response.json()["detail"])
+            self.assertEqual(self.request("GET", "/api/generations").json(), [])
+        generate.assert_not_called()
+
+    def test_direct_composition_failures_preserve_original_without_scenes_or_retry(self):
+        self.save_seedream_profile()
+        fields = {"prompt": "圣诞场景", "profile_id": "seedream-test", "style": "细腻纹理", "placement": "满版"}
+        for status, size, validation in (
+            ("incompatible", (64, 96), None),
+            ("out_of_bounds", (64, 128), {"status": "out_of_bounds", "message": "主体越界"}),
+            ("unverified", (64, 128), {"status": "unverified", "message": "无法检查主体"}),
+        ):
+            with self.subTest(status=status):
+                source = Image.new("RGBA", size, (40, 95, 180, 255))
+                with (
+                    patch.object(web_server, "generate_image", return_value=source) as generate,
+                    patch.object(web_server, "validate_direct_artwork", wraps=web_server.validate_direct_artwork,
+                                 **({"return_value": validation} if validation else {})),
+                    patch.object(web_server, "render_scene") as render,
+                ):
+                    response = self.request("POST", "/api/generations", json=fields)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    job = self.wait_for_generation(response.json()["job_id"])
+                    self.assertEqual(job["status"], "failed", job)
+                    self.assertTrue(job["artwork_id"])
+                    artwork_url = f"/api/artworks/{job['artwork_id']}"
+                    result = self.request("GET", artwork_url)
+                    self.assertEqual(result.status_code, 200, result.text)
+                    artwork = result.json()
+                    self.assertEqual(artwork["render_mode"], "direct")
+                    self.assertEqual(artwork["composition_check"]["status"], status)
+                    self.assertTrue(artwork["composition_check"]["message"])
+                    self.assertTrue(all(not scene["ready"] for scene in artwork["previews"]))
+                    original = self.request("GET", artwork["image_url"])
+                    self.assertEqual(original.status_code, 200, original.text)
+                    with Image.open(io.BytesIO(original.content)) as image:
+                        self.assertEqual(image.size, size)
+                        self.assertEqual(image.tobytes(), source.tobytes())
+                    for method, route, body in (
+                        ("GET", "/print-preview.png", None),
+                        ("GET", "/previews/1.png", None),
+                        ("POST", "/previews", {}),
+                        ("POST", "/previews/1", {}),
+                        ("POST", "/export", {"product_id": "BLOCKED"}),
+                    ):
+                        blocked = self.request(method, artwork_url + route, json=body)
+                        self.assertEqual(blocked.status_code, 422, blocked.text)
+                    generate.assert_called_once()
+                    render.assert_not_called()
+        self.assertEqual(len(self.request("GET", "/api/artworks").json()), 3)
+        self.assertFalse(web_server.EXPORT_DIR.exists())
+
+    def test_legacy_artwork_converts_only_after_checks_pass_without_calling_model(self):
+        folder = web_server.PROJECT_DIR / "legacy"
+        folder.mkdir(parents=True)
+        image_path = folder / "artwork.png"
+        Image.new("RGBA", (64, 128), "red").save(image_path)
+        artwork = web_server.Artwork("legacy", "Existing", "", "", "", "", "细腻纹理", [], "满版", "now", str(image_path), scale=110)
+        web_server._save_artwork(artwork)
+        metadata_path = folder / "artwork.json"
+        metadata = web_server.load_json(metadata_path, {})
+        metadata.pop("render_mode", None)
+        metadata.pop("composition_check", None)
+        web_server.save_json(metadata_path, metadata)
+        original = image_path.read_bytes()
+        artwork_url = "/api/artworks/legacy"
+        with (
+            patch("workbench_core._artwork_subject_mask", return_value=None),
+            patch.object(web_server, "generate_image") as generate,
+            patch.object(web_server, "validate_direct_artwork", side_effect=[
+                {"status": "out_of_bounds", "message": "主体越界"},
+                {"status": "passed", "message": ""},
+            ]),
+        ):
+            response = self.request("GET", artwork_url)
+            self.assertEqual(response.status_code, 200, response.text)
+            before = response.json()
+            self.assertEqual(before["render_mode"], "legacy")
+            blocked = self.request("POST", f"{artwork_url}/direct-fit", json={})
+            self.assertEqual(blocked.status_code, 422, blocked.text)
+            after_rejection = self.request("GET", artwork_url).json()
+            for field in ("render_mode", "previews", "scale", "print_preview_version"):
+                self.assertEqual(after_rejection[field], before[field])
+            result = self.request("POST", f"{artwork_url}/direct-fit", json={})
+            self.assertEqual(result.status_code, 200, result.text)
+            after = result.json()
+            self.assertEqual(after["render_mode"], "direct")
+            self.assertEqual(after["composition_check"]["status"], "passed")
+            self.assertNotEqual(after["print_preview_version"], before["print_preview_version"])
+            self.assertNotEqual(after["preview_renderer_version"], before["preview_renderer_version"])
+            self.assertTrue(all(scene["ready"] for scene in after["previews"]))
+            self.assertEqual(self.request("GET", artwork_url).json()["previews"], after["previews"])
+        generate.assert_not_called()
+        self.assertEqual(image_path.read_bytes(), original)
 
     def test_generation_queue_runs_at_most_five_and_starts_waiting_job(self):
         self.save_seedream_profile()

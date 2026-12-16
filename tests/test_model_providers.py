@@ -73,6 +73,20 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(body["response_format"], "url")
         self.assertEqual(body["size"], "2K")
 
+    def test_direct_generation_passes_an_exact_size_to_a_supported_provider(self):
+        seedream = "seedream-image-v5.0-pro"
+        hy = "hy-image-v3.5-preview"
+        self.assertEqual(providers.direct_generation_size("tokenhub_seedream", seedream), "1504x3008")
+        self.assertEqual(providers.direct_generation_size("tokenhub_hy", hy), "1618x3289")
+        self.assertIsNone(providers.direct_generation_size("openai_images", "gpt-image-1"))
+        self.assertIsNone(providers.direct_generation_size("tokenhub_hy", "custom-hy"))
+        for adapter, model, size in (("tokenhub_seedream", seedream, "1504x3008"), ("tokenhub_hy", hy, "1618x3289")):
+            with self.subTest(adapter=adapter), patch.object(providers, "_submit_sync") as submit:
+                providers.generate_image(adapter, "https://example.test/v1", model, "key", "prompt", output_size=size)
+                self.assertEqual(submit.call_args.args[2]["size"], size)
+        with self.assertRaisesRegex(ValueError, "整幅直出尺寸"):
+            providers.build_request_payload("openai_images", "gpt-image-1", "prompt", output_size="1504x3008")
+
     def test_hy_stream_extracts_final_image_url(self):
         event = {"choices": [{"delta": {"image": {"url": "https://images.example.test/hy.png"}}}]}
         line = "data: " + __import__("json").dumps(event)

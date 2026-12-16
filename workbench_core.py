@@ -5,7 +5,7 @@ import io
 import logging
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 from psd_tools import PSDImage
 
-from model_providers import infer_provider_type
+from model_providers import PROVIDER_OPTIONS, SEEDREAM_PROMPT_MAX_CHARS, infer_provider_type
 
 
 APP_ROOT = Path(__file__).resolve().parent
@@ -36,6 +36,8 @@ ARTWORK_AUTOFIT_SCALE = 0.8
 RENDERER_VERSION = "background-only-extend-2"
 MOCKUP_WIDTH = 1575
 MOCKUP_HEIGHT = 3150
+DIRECT_ASPECT_TOLERANCE = 0.02
+DIRECT_CAMERA_FRACTION = 0.35
 TEMPLATE_REFERENCE = APP_ROOT / "assets" / "templates" / "uv_17promax_reference.tif"
 PRINTABLE_AREA_MASK = APP_ROOT / "assets" / "templates" / "printable_area_1132x2264.png"
 SUBJECT_SAFE_AREA_MASK = APP_ROOT / "assets" / "templates" / "subject_safe_area_1132x2264.png"
@@ -47,6 +49,13 @@ CAMERA_SAFE_COMPOSITION_GUIDANCE = (
     "参考画布 1132 × 2264 px（1:2）。主体完整留在黄色安全框内，宽≤画布70%、高≤35%，中心位于画布高度60%–75%；"
     "避开镜头孔、壳边和圆角。顶部35%仅放背景、纹理和非关键装饰。背景铺满边缘，不裁主体。"
     "即使指定大特写或上方构图，仍须遵守主体尺寸和黄色安全框。"
+)
+DIRECT_COMPOSITION_GUIDANCE = (
+    f"按 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、比例 1:2 的纵向参考画布构图。"
+    f"顶部 {DIRECT_CAMERA_FRACTION:.0%} 仅放背景、纹理和非关键装饰，预留摄像头遮挡。"
+    "主图及所有关联物体的完整轮廓都要位于紫色打印区域内，向内留出黄色安全线的余量，避开镜头孔、壳边和圆角。"
+    "主体优先集中于横向 20%–80%、纵向 42%–73% 的下方中央，避免特写把关键部分截断。"
+    "背景自然连续铺满四边，延续边缘纹理与细节。只生成平面图案，不画参考线、遮罩颜色、手机壳或镜头。"
 )
 SCENE_NAMES = [
     "正面酒红手持", "花瓶侧握", "黑壳斜握", "象牙白平铺",
@@ -113,6 +122,8 @@ class Artwork:
     validation_status: str = "not_required"
     customer_intake_id: str = ""
     repair_cost_rmb: float = 0.0
+    render_mode: str = "legacy"
+    composition_check: dict[str, Any] = field(default_factory=dict)
 
 
 def load_json(path: Path, default: Any) -> Any:
@@ -134,7 +145,20 @@ def safe_name(value: str) -> str:
     return cleaned.strip("._-") or "case"
 
 
-def build_image_prompt(prompt: str, style: str, placement: str, model: str = "") -> str:
+def build_image_prompt(prompt: str, style: str, placement: str, model: str = "", *, direct: bool = False) -> str:
+    if direct:
+        instructions = (
+            "产品模板：UV Apple iPhone 17 Pro Max 天眼阶梯",
+            f"绘画方式：{style}。构图：{placement}。{AUTO_PALETTE_GUIDANCE}",
+            DIRECT_COMPOSITION_GUIDANCE,
+            "上述主体与边界规则适用于所有构图，优先于特写或上方构图要求。",
+        )
+        enriched = "\n".join((prompt.strip(), *instructions))
+        if model.strip().lower() == PROVIDER_OPTIONS["tokenhub_seedream"]["model"] and len(enriched) > SEEDREAM_PROMPT_MAX_CHARS:
+            available = SEEDREAM_PROMPT_MAX_CHARS - len("\n".join(("", *instructions)))
+            raise ValueError(f"含构图规则的 Seedream v5 Pro 提示词最多 {SEEDREAM_PROMPT_MAX_CHARS} 字符，请将自定义描述缩短至 {available} 字符以内。")
+        return enriched
+
     parts = [
         prompt.strip(),
         "产品模板：UV Apple iPhone 17 Pro Max 天眼阶梯",
@@ -527,6 +551,54 @@ def customer_subject_is_safe(
     return passed, details
 
 
+def _can_fit_directly(size: tuple[int, int]) -> bool:
+    if min(size) <= 0:
+        return False
+    aspect = size[0] / size[1]
+    return all(
+        abs(aspect / target_aspect - 1) <= DIRECT_ASPECT_TOLERANCE
+        for target_aspect in (PRINT_WIDTH / PRINT_HEIGHT, MOCKUP_WIDTH / MOCKUP_HEIGHT)
+    )
+
+
+def validate_direct_artwork(image: Image.Image) -> dict[str, Any]:
+    """Verify the original image before its full frame goes to print or a mockup."""
+    source = ImageOps.exif_transpose(image).convert("RGBA")
+    result = {"source_size": list(source.size)}
+    if not _can_fit_directly(source.size):
+        return {
+            **result,
+            "status": "incompatible",
+            "message": f"原图为 {source.width} × {source.height} px，比例不适合整幅直出。请选择支持接近 1:2 的模型。",
+        }
+    if source.getchannel("A").getextrema()[0] < 255:
+        return {**result, "status": "incompatible", "message": "原图有透明区域。请生成背景铺满四边的作品。"}
+
+    try:
+        mask, bounds, coverage = segment_customer_subject(source)
+        subject = np.asarray(mask.convert("L")) >= 128
+        subject_pixels = int(np.count_nonzero(subject))
+        if subject.shape != (source.height, source.width) or not subject_pixels:
+            raise ValueError("Missing or mismatched subject mask")
+        with Image.open(PRINTABLE_AREA_MASK) as template_mask:
+            printable = np.asarray(template_mask.convert("L").resize(source.size, Image.Resampling.NEAREST)) > 0
+    except Exception:
+        logging.getLogger(__name__).debug("Could not verify direct-print composition.", exc_info=True)
+        return {**result, "status": "unverified", "message": "暂时无法确认主体是否完整位于紫色打印区，已保留原图。"}
+
+    # Camera space is reserved even where the purple reference includes an area beside the cutout.
+    printable[:round(source.height * DIRECT_CAMERA_FRACTION)] = False
+    outside = int(np.count_nonzero(subject & ~printable))
+    return {
+        **result,
+        "status": "out_of_bounds" if outside else "passed",
+        "message": "检测到主体超出紫色打印区或进入顶部摄像头避让区。" if outside else "主体通过紫色打印区检查。",
+        "subject_bounds": list(bounds),
+        "subject_coverage": coverage,
+        "outside_print_ratio": outside / subject_pixels,
+    }
+
+
 def build_template_overlay() -> Image.Image:
     if not TEMPLATE_REFERENCE.is_file():
         raise FileNotFoundError(f"厂家参考线文件不存在：{TEMPLATE_REFERENCE.name}")
@@ -593,6 +665,8 @@ def ensure_scenes() -> list[Path]:
 
 def fit_print_canvas(source: Image.Image, artwork: Artwork) -> Image.Image:
     canvas_size = (PRINT_WIDTH, PRINT_HEIGHT)
+    if artwork.render_mode == "direct":
+        return _fit_direct_canvas(source, canvas_size)
     if not artwork.visible:
         return Image.new("RGBA", canvas_size, (0, 0, 0, 0))
     source = ImageOps.exif_transpose(source).convert("RGBA")
@@ -759,9 +833,18 @@ def _load_calibrations_cached(source_mtime_ns: int) -> list[dict[str, Any]]:
     return results
 
 
-def fit_mockup_canvas(source: Image.Image) -> Image.Image:
+def _fit_direct_canvas(source: Image.Image, size: tuple[int, int]) -> Image.Image:
     source = ImageOps.exif_transpose(source).convert("RGBA")
-    return fit_without_cropping(source, (MOCKUP_WIDTH, MOCKUP_HEIGHT))
+    if not _can_fit_directly(source.size):
+        raise ValueError("原图比例不适合整幅直出。")
+    return source.resize(size, Image.Resampling.LANCZOS)
+
+
+def fit_mockup_canvas(source: Image.Image, *, direct: bool = False) -> Image.Image:
+    size = (MOCKUP_WIDTH, MOCKUP_HEIGHT)
+    if direct:
+        return _fit_direct_canvas(source, size)
+    return fit_without_cropping(source, size)
 
 
 def render_scene(base_path: Path, art: Image.Image, calibration: dict[str, Any] | None) -> Image.Image:

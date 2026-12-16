@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import uuid
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -51,7 +52,7 @@ from workbench_core import (
     safe_name,
     save_json,
 )
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -557,7 +558,7 @@ class MainWindow(QMainWindow):
         form.addRow("水平位置", self.x_spin)
         form.addRow("垂直位置", self.y_spin)
         layout.addLayout(form)
-        for control in (self.layer_visibility, self.scale_spin, self.rotation_spin, self.opacity_spin, self.x_spin, self.y_spin):
+        for control in self._artwork_transform_controls():
             if isinstance(control, QCheckBox):
                 control.toggled.connect(self.update_artwork_transform)
             else:
@@ -571,6 +572,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(source_group)
         layout.addStretch(1)
         return panel
+
+    def _artwork_transform_controls(self):
+        return self.layer_visibility, self.scale_spin, self.rotation_spin, self.opacity_spin, self.x_spin, self.y_spin
 
     def _build_works_page(self) -> QWidget:
         page = QWidget()
@@ -695,6 +699,11 @@ class MainWindow(QMainWindow):
             card.clear()
         self.generate_button.setEnabled(True)
         self.export_button.setEnabled(False)
+        self.reuse_button.setEnabled(True)
+        self.overlay_checkbox.setEnabled(True)
+        self.canvas_info.setText(f"{PRINT_WIDTH} × {PRINT_HEIGHT} px  ·  {PRINT_DPI} DPI")
+        for control in self._artwork_transform_controls():
+            control.setEnabled(True)
         self._schedule_draft_save()
         self.change_page(0)
 
@@ -785,29 +794,55 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "图案生成失败", error)
 
     def _apply_artwork(self, artwork: Artwork):
+        saved = load_json(PROJECT_DIR / artwork.artwork_id / "artwork.json", None)
+        if isinstance(saved, dict):
+            artwork = Artwork(**saved)
         self.selected_artwork = artwork
+        direct = artwork.render_mode == "direct"
+        composition_issue = self._composition_issue(artwork)
         self.preview_pixmaps.clear()
         for card in self.preview_cards:
             card.clear()
         self.export_button.setEnabled(False)
+        self.reuse_button.setEnabled(not composition_issue)
+        self.overlay_checkbox.setEnabled(not composition_issue)
+        self.canvas_info.setText("原图预览" if composition_issue else f"{PRINT_WIDTH} × {PRINT_HEIGHT} px  ·  {PRINT_DPI} DPI")
         self.prompt.setPlainText(artwork.prompt)
         self.style_combo.setCurrentText(artwork.style)
         self.placement_combo.setCurrentText(artwork.placement)
-        self.layer_visibility.setChecked(artwork.visible)
-        self.scale_spin.setValue(artwork.scale)
-        self.rotation_spin.setValue(artwork.rotation)
-        self.opacity_spin.setValue(artwork.opacity)
-        self.x_spin.setValue(artwork.x_offset)
-        self.y_spin.setValue(artwork.y_offset)
-        image = Image.open(artwork.image_path).convert("RGBA")
-        canvas = fit_print_canvas(image, artwork)
-        self._set_canvas_image(canvas)
-        self.scene_status.setText(f"已载入作品：{artwork.title}。可重新渲染 8 张样品预览。")
+        with ExitStack() as signal_blockers:
+            for control in self._artwork_transform_controls():
+                signal_blockers.enter_context(QSignalBlocker(control))
+                control.setEnabled(not direct)
+            self.layer_visibility.setChecked(direct or artwork.visible)
+            self.scale_spin.setValue(100 if direct else artwork.scale)
+            self.rotation_spin.setValue(0 if direct else artwork.rotation)
+            self.opacity_spin.setValue(100 if direct else artwork.opacity)
+            self.x_spin.setValue(0 if direct else artwork.x_offset)
+            self.y_spin.setValue(0 if direct else artwork.y_offset)
+        self.refresh_canvas()
+        self.scene_status.setText(composition_issue or f"已载入作品：{artwork.title}。可重新渲染 8 张样品预览。")
         self._schedule_draft_save()
 
-    def _set_canvas_image(self, image: Image.Image):
+    @staticmethod
+    def _composition_issue(artwork: Artwork) -> str:
+        if artwork.render_mode == "direct" and artwork.composition_check.get("status") != "passed":
+            return artwork.composition_check.get("message") or "原图尚未通过紫色打印区检查。"
+        return ""
+
+    def _sync_selected_artwork(self):
+        artwork = self.selected_artwork
+        if artwork:
+            saved = load_json(PROJECT_DIR / artwork.artwork_id / "artwork.json", None)
+            if isinstance(saved, dict) and (
+                saved.get("render_mode", "legacy") != artwork.render_mode
+                or saved.get("composition_check", {}) != artwork.composition_check
+            ):
+                self._apply_artwork(artwork)
+
+    def _set_canvas_image(self, image: Image.Image, *, overlay: bool = True):
         pixmap = image_to_pixmap(image)
-        if self.overlay_checkbox.isChecked():
+        if overlay and self.overlay_checkbox.isChecked():
             reference = self._reference_overlay()
             if reference is not None:
                 pixmap = pixmap.scaled(reference.size(), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
@@ -825,17 +860,30 @@ class MainWindow(QMainWindow):
 
     def refresh_canvas(self, *_):
         if self.selected_artwork:
-            self._set_canvas_image(fit_print_canvas(Image.open(self.selected_artwork.image_path), self.selected_artwork))
+            artwork = self.selected_artwork
+            original_only = bool(self._composition_issue(artwork))
+            with Image.open(artwork.image_path) as image:
+                canvas = ImageOps.exif_transpose(image) if original_only else fit_print_canvas(image, artwork)
+                self._set_canvas_image(canvas, overlay=not original_only)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.selected_artwork:
-            image = Image.open(self.selected_artwork.image_path).convert("RGBA")
-            self._set_canvas_image(fit_print_canvas(image, self.selected_artwork))
+        self.refresh_canvas()
+
+    @staticmethod
+    def _artwork_mockup_canvas(artwork: Artwork) -> Image.Image:
+        with Image.open(artwork.image_path) as source:
+            if artwork.render_mode == "direct":
+                return fit_mockup_canvas(source, direct=True)
+            return fit_mockup_canvas(fit_print_canvas(source, artwork))
 
     def render_previews(self):
+        self._sync_selected_artwork()
         if not self.selected_artwork:
             QMessageBox.information(self, "没有已保存图案", "先生成或从作品列表选择一个图案。")
+            return
+        artwork = self.selected_artwork
+        if self._composition_issue(artwork):
             return
         if len(self.scene_paths) != 8:
             QMessageBox.warning(self, "场景资源不可用", "PSD 必须读取为 8 张场景后才能生成商品图。")
@@ -844,17 +892,19 @@ class MainWindow(QMainWindow):
             self.scene_status.setText("PSD 已读取 8 个场景，但 8 个印刷面透视/开孔标定尚未配置。请在场景标定文件中完成标定后再导出商品图。")
             QMessageBox.warning(self, "场景尚未标定", "已读取原始 8 个场景。印刷面四边形和保护遮罩还未标定，因此不会输出错误的透视合成图。")
             return
-        artwork = self.selected_artwork
-        mockup_art = fit_mockup_canvas(fit_print_canvas(Image.open(artwork.image_path), artwork))
+        mockup_art = self._artwork_mockup_canvas(artwork)
         self.export_button.setEnabled(False)
         self.statusBar().showMessage("正在渲染 8 张商品预览……")
         tasks = [(i, self.scene_paths[i], mockup_art.copy(), self.scene_calibrations[i]) for i in range(8)]
-        worker = Worker(lambda: [(i, render_scene(path, art, calibration)) for i, path, art, calibration in tasks])
+        worker = Worker(lambda: (artwork, [(i, render_scene(path, art, calibration)) for i, path, art, calibration in tasks]))
         worker.signals.finished.connect(self._previews_finished)
-        worker.signals.failed.connect(self._scene_render_failed)
+        worker.signals.failed.connect(lambda error: self._scene_render_failed(artwork, error))
         self.thread_pool.start(worker)
 
-    def _previews_finished(self, results):
+    def _previews_finished(self, result):
+        artwork, results = result
+        if artwork is not self.selected_artwork:
+            return
         self.preview_pixmaps = [image_to_pixmap(image) for _, image in results]
         for index, pixmap in enumerate(self.preview_pixmaps):
             self.preview_cards[index].setPixmap(pixmap.scaled(135, 102, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -863,17 +913,23 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("8 张样品图渲染完成。", 5000)
 
     def render_one_scene(self, index: int):
+        self._sync_selected_artwork()
         if not self.selected_artwork or len(self.scene_paths) != 8 or len(self.scene_calibrations) != 8:
             return
         artwork = self.selected_artwork
-        image = fit_mockup_canvas(fit_print_canvas(Image.open(artwork.image_path), artwork))
+        if self._composition_issue(artwork):
+            return
+        image = self._artwork_mockup_canvas(artwork)
         self.statusBar().showMessage(f"正在重新渲染场景 {index + 1:02d}……")
-        worker = Worker(lambda: render_scene(self.scene_paths[index], image, self.scene_calibrations[index]))
-        worker.signals.finished.connect(lambda scene, i=index: self._single_preview_finished(i, scene))
-        worker.signals.failed.connect(self._scene_render_failed)
+        worker = Worker(lambda: (artwork, index, render_scene(self.scene_paths[index], image, self.scene_calibrations[index])))
+        worker.signals.finished.connect(self._single_preview_finished)
+        worker.signals.failed.connect(lambda error: self._scene_render_failed(artwork, error))
         self.thread_pool.start(worker)
 
-    def _single_preview_finished(self, index: int, image: Image.Image):
+    def _single_preview_finished(self, result):
+        artwork, index, image = result
+        if artwork is not self.selected_artwork:
+            return
         pixmap = image_to_pixmap(image)
         while len(self.preview_pixmaps) < 8:
             self.preview_pixmaps.append(QPixmap())
@@ -882,12 +938,16 @@ class MainWindow(QMainWindow):
         self.export_button.setEnabled(len(self.preview_pixmaps) == 8 and not any(item.isNull() for item in self.preview_pixmaps))
         self.statusBar().showMessage(f"场景 {index + 1:02d} 已重新渲染。", 4000)
 
-    def _scene_render_failed(self, error: str):
+    def _scene_render_failed(self, artwork: Artwork, error: str):
+        if artwork is not self.selected_artwork:
+            return
         self.export_button.setEnabled(False)
         self.statusBar().showMessage("场景渲染失败。印刷稿仍可继续保存和导出。", 7000)
         QMessageBox.warning(self, "场景渲染失败", error)
 
     def open_scene(self, index: int):
+        if self.selected_artwork and self._composition_issue(self.selected_artwork):
+            return
         if index < len(self.preview_pixmaps) and not self.preview_pixmaps[index].isNull():
             pixmap = self.preview_pixmaps[index]
         elif index < len(self.scene_base_pixmaps):
@@ -897,22 +957,26 @@ class MainWindow(QMainWindow):
         SceneViewer(pixmap, SCENE_NAMES[index], self).exec()
 
     def update_artwork_transform(self, *_):
-        if not self.selected_artwork:
+        if not self.selected_artwork or self.selected_artwork.render_mode == "direct":
             return
         artwork = self.selected_artwork
+        path = PROJECT_DIR / artwork.artwork_id / "artwork.json"
+        saved = load_json(path, None)
+        if not isinstance(saved, dict):
+            return
+        if saved.get("render_mode") == "direct":
+            self._apply_artwork(artwork)
+            return
         artwork.visible = self.layer_visibility.isChecked()
         artwork.scale = self.scale_spin.value()
         artwork.rotation = self.rotation_spin.value()
         artwork.opacity = self.opacity_spin.value()
         artwork.x_offset = self.x_spin.value()
         artwork.y_offset = self.y_spin.value()
-        folder = PROJECT_DIR / artwork.artwork_id
-        save_json(folder / "artwork.json", asdict(artwork))
-        if artwork.visible:
-            self._set_canvas_image(fit_print_canvas(Image.open(artwork.image_path), artwork))
-        else:
-            blank = Image.new("RGBA", (PRINT_WIDTH, PRINT_HEIGHT), (0, 0, 0, 0))
-            self._set_canvas_image(blank)
+        saved.update(visible=artwork.visible, scale=artwork.scale, rotation=artwork.rotation,
+                     opacity=artwork.opacity, x_offset=artwork.x_offset, y_offset=artwork.y_offset)
+        save_json(path, saved)
+        self.refresh_canvas()
 
     def _refresh_artwork_list(self):
         self.artwork_list.clear()
@@ -969,8 +1033,11 @@ class MainWindow(QMainWindow):
         self.render_previews()
 
     def export_delivery(self):
+        self._sync_selected_artwork()
         if not self.selected_artwork:
             QMessageBox.information(self, "没有已保存图案", "先选择或生成一个图案。")
+            return
+        if self._composition_issue(self.selected_artwork):
             return
         if len(self.preview_pixmaps) != 8:
             QMessageBox.information(self, "样品图尚未完成", "请先完成 8 张场景预览。")

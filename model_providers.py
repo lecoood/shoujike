@@ -15,6 +15,7 @@ from PIL import Image
 TOKENHUB_BASE_URL = "https://tokenhub.tencentmaas.com"
 POLL_INTERVAL_SECONDS = 3
 POLL_TIMEOUT_SECONDS = 300
+SEEDREAM_PROMPT_MAX_CHARS = 600
 
 PROVIDER_OPTIONS = {
     "tokenhub_hy": {
@@ -43,6 +44,15 @@ PROVIDER_OPTIONS = {
         "model": "gpt-image-1",
     },
 }
+
+
+def direct_generation_size(provider_type: str, model: str) -> str | None:
+    model = model.strip().lower()
+    if provider_type == "tokenhub_seedream" and model == PROVIDER_OPTIONS["tokenhub_seedream"]["model"]:
+        return "1504x3008"
+    if provider_type == "tokenhub_hy" and model == PROVIDER_OPTIONS["tokenhub_hy"]["model"]:
+        return "1618x3289"
+    return None
 
 
 def infer_provider_type(model: str, base_url: str = "") -> str:
@@ -107,13 +117,17 @@ def provider_request_url(provider_type: str, base_url: str) -> str:
     return tokenhub_url(base_url, route)
 
 
-def build_request_payload(provider_type: str, model: str, prompt: str) -> dict[str, Any]:
-    if provider_type == "tokenhub_seedream" and len(prompt) > 600:
-        raise ValueError("Seedream v5 Pro 提示词上限为 600 个字符，请缩短描述后重试。")
+def build_request_payload(
+    provider_type: str, model: str, prompt: str, *, output_size: str | None = None
+) -> dict[str, Any]:
+    if output_size is not None and output_size != direct_generation_size(provider_type, model):
+        raise ValueError("当前模型未验证支持要求的整幅直出尺寸。")
+    if provider_type == "tokenhub_seedream" and len(prompt) > SEEDREAM_PROMPT_MAX_CHARS:
+        raise ValueError(f"Seedream v5 Pro 提示词上限为 {SEEDREAM_PROMPT_MAX_CHARS} 个字符，请缩短描述后重试。")
     if provider_type == "tokenhub_hy":
         return {
             "model": model,
-            "size": "1618x3289",
+            "size": output_size or "1618x3289",
             "messages": [{
                 "role": "user",
                 "content": [{"type": "text", "text": prompt}],
@@ -124,7 +138,7 @@ def build_request_payload(provider_type: str, model: str, prompt: str) -> dict[s
         return {
             "model": model,
             "prompt": prompt,
-            "size": "2K",
+            "size": output_size or "2K",
             "response_format": "url",
             "watermark": False,
         }
@@ -326,10 +340,19 @@ def _poll_task(
     raise TimeoutError("图片生成任务等待超过 5 分钟，请在错误提示中记录任务 ID 后重试。")
 
 
-def generate_image(provider_type: str, base_url: str, model: str, api_key: str, prompt: str, *, report_cost=None) -> Image.Image:
+def generate_image(
+    provider_type: str,
+    base_url: str,
+    model: str,
+    api_key: str,
+    prompt: str,
+    *,
+    report_cost=None,
+    output_size: str | None = None,
+) -> Image.Image:
     endpoint = provider_request_url(provider_type, base_url)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = build_request_payload(provider_type, model, prompt)
+    payload = build_request_payload(provider_type, model, prompt, output_size=output_size)
     if provider_type == "tokenhub_hy":
         return _submit_sync(endpoint, headers, payload, stream=True, report_cost=report_cost)
     if provider_type in {"tokenhub_seedream", "openai_images"}:

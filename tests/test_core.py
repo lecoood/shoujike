@@ -8,7 +8,13 @@ from PIL import Image, ImageChops, ImageDraw
 from unittest.mock import patch
 
 import app
-from workbench_core import _make_background_plate, fit_without_cropping, segment_customer_subject, validate_customer_image
+from workbench_core import (
+    _make_background_plate,
+    fit_without_cropping,
+    segment_customer_subject,
+    validate_customer_image,
+    validate_direct_artwork,
+)
 
 
 class PrintWorkflowTests(unittest.TestCase):
@@ -30,6 +36,58 @@ class PrintWorkflowTests(unittest.TestCase):
         explicit_prompt = app.build_image_prompt("主体明确放在画面上方", "平面插画", "局部构图")
         self.assertTrue(explicit_prompt.startswith("主体明确放在画面上方\n"))
         self.assertIn("即使指定大特写或上方构图", explicit_prompt)
+
+    def test_direct_prompt_preserves_design_description_and_protects_related_subjects(self):
+        text = "圣诞老人、完整驯鹿、雪橇和礼物，背景是冬夜街景"
+        prompt = app.build_image_prompt(text, "平面插画", "满版", "seedream-image-v5.0-pro", direct=True)
+        self.assertTrue(prompt.startswith(text + "\n"))
+        for requirement in ("1132 × 2264 px", "比例 1:2", "顶部 35%", "所有关联物体的完整轮廓", "紫色打印区域内", "黄色安全线", "背景自然连续铺满四边"):
+            self.assertIn(requirement, prompt)
+        self.assertLessEqual(len(prompt), 600)
+        with self.assertRaisesRegex(ValueError, "600"):
+            app.build_image_prompt("赛车" * 300, "商业摄影", "满版", "seedream-image-v5.0-pro", direct=True)
+
+    def test_direct_composition_validates_all_subjects_against_real_template(self):
+        image = Image.new("RGB", (160, 320), (36, 62, 90))
+        mask = Image.new("L", image.size, 0)
+        draw = ImageDraw.Draw(mask)
+        draw.rectangle((45, 175, 72, 221), fill=255)
+        draw.rectangle((90, 162, 117, 222), fill=255)
+        with patch("workbench_core.segment_customer_subject", side_effect=lambda source: (mask, mask.getbbox(), 0.05)):
+            self.assertEqual(validate_direct_artwork(image)["status"], "passed")
+            # A related object inside the purple reference beside the camera still must avoid the top reserve.
+            draw.rectangle((109, 40, 120, 48), fill=255)
+            details = validate_direct_artwork(image)
+            self.assertEqual(details["status"], "out_of_bounds")
+            self.assertGreater(details["outside_print_ratio"], 0)
+
+        mask = Image.new("L", image.size, 0)
+        ImageDraw.Draw(mask).rectangle((5, 175, 59, 220), fill=255)
+        with patch("workbench_core.segment_customer_subject", return_value=(mask, mask.getbbox(), 0.05)):
+            self.assertEqual(validate_direct_artwork(image)["status"], "out_of_bounds")
+
+        with patch("workbench_core.segment_customer_subject", side_effect=RuntimeError("unavailable")) as segment:
+            self.assertEqual(validate_direct_artwork(Image.new("RGB", (160, 240)))["status"], "incompatible")
+            segment.assert_not_called()
+            self.assertEqual(validate_direct_artwork(image)["status"], "unverified")
+
+    def test_direct_canvases_preserve_original_edges_without_legacy_adaptation(self):
+        source = Image.new("RGBA", (150, 300), (24, 47, 89, 255))
+        draw = ImageDraw.Draw(source)
+        draw.line((0, 0, 0, 299), fill=(255, 0, 0, 255), width=3)
+        draw.line((149, 0, 149, 299), fill=(0, 255, 0, 255), width=3)
+        draw.line((0, 0, 149, 0), fill=(0, 0, 255, 255), width=3)
+        draw.line((0, 299, 149, 299), fill=(255, 255, 0, 255), width=3)
+        artwork = app.Artwork("id", "title", "prompt", "profile", "model", "template", "style", [], "满版", "now", "", render_mode="direct")
+        with patch("workbench_core._artwork_subject_mask", side_effect=AssertionError("legacy fitting")), \
+             patch("workbench_core.fit_without_cropping", side_effect=AssertionError("legacy fitting")):
+            print_canvas = app.fit_print_canvas(source, artwork)
+            mockup_canvas = app.fit_mockup_canvas(source, direct=True)
+        self.assertEqual(print_canvas.size, (1618, 3289))
+        self.assertEqual(mockup_canvas.size, (1575, 3150))
+        for canvas in (print_canvas, mockup_canvas):
+            self.assertIsNone(ImageChops.difference(canvas.convert("RGB"), source.convert("RGB").resize(canvas.size, Image.Resampling.LANCZOS)).getbbox())
+            self.assertEqual(canvas.getchannel("A").getextrema(), (255, 255))
 
     def test_legacy_seedream_profile_migrates_to_tokenhub_seedream_adapter(self):
         profile = app.model_profile_from_data({

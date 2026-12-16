@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261214">
+  <link rel="stylesheet" href="/static/style.css?v=20261216">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
-  <script defer src="/static/app.js?v=20261214"></script>
+  <script defer src="/static/app.js?v=20261216"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -80,7 +80,8 @@
               <div class="field"><label for="placement">构图区域</label><select id="placement"></select></div>
             </div>
             <div class="field"><label for="profile">图像模型</label><select id="profile"><option value="">请选择模型配置</option></select></div>
-            <div class="prompt-note"><span>i</span><span>未指定主体位置时，主图默认避开顶部约 35% 的摄像头区域，背景仍可铺满；明确指定位置时按描述生成。可在描述中指定颜色，未指定时模型会自动搭配。模型不会绘制刀模或手机壳样机。</span></div>
+            <p class="form-message error hidden" id="direct-model-note" role="status"></p>
+            <div class="prompt-note"><span>i</span><span>直接生成接近 1:2 的完整印花，按描述自动配色。完整主体安排在紫色打印区内的下方中央，顶部 35% 留给背景。画到四边的背景由模型直接生成。</span></div>
             <button class="button-primary full-button" id="generate">✦　生成印花图案</button>
             <div class="customer-upload-card">
               <strong>客户来图定制</strong>
@@ -102,15 +103,16 @@
               <img class="print-overlay hidden" id="print-overlay" alt="紫色厂家打印区、主体安全范围与摄像头参考线">
               <span class="canvas-dim dim-top">1618 px</span><span class="canvas-dim dim-side">3289 px</span>
             </div>
-            <div class="canvas-caption"><span><i class="dot dot-teal"></i>图案范围</span><span><i class="dot dot-outline"></i>厂家定位参考线</span><span class="muted">构图参考 1132 × 2264 px · 生产 TIFF 1618 × 3289 px / 500 DPI</span></div>
-            <div class="print-area-guidance" id="print-area-guidance">主要主体完整轮廓须在黄色安全线内，宽度不超过画布 70%、高度不超过 35%。主图缩至 80% 居中，系统识别主体后仅延展背景，不会复制主体填边。黄色安全线按厂家参考图估算。</div>
-            <div class="scene-section-heading"><div><h3>成品场景预览</h3><span>原始 PSD 合成 · 点击图片放大</span></div><button class="button-secondary small-button" id="render-all" disabled>重新渲染 8 张</button></div>
+            <div class="canvas-caption" id="canvas-caption"><span><i class="dot dot-teal"></i>图案范围</span><span><i class="dot dot-outline"></i>厂家定位参考线</span><span class="muted">构图参考 1132 × 2264 px · 生产 TIFF 1618 × 3289 px / 500 DPI</span></div>
+            <div class="print-area-guidance" id="print-area-guidance" role="status">紫色区域是主体的打印范围，黄色线标出内侧余量。边界按厂家参考图估算。</div>
+            <div class="scene-section-heading" id="scene-heading"><div><h3>成品场景预览</h3><span>原始 PSD 合成 · 点击图片放大</span></div><button class="button-secondary small-button" id="render-all" disabled>重新渲染 8 张</button></div>
             <div class="scene-grid" id="scene-grid"></div>
           </section>
 
           <aside class="panel properties-panel">
             <div class="panel-heading"><div><span class="step">03</span><h2>作品属性</h2></div></div>
             <div class="selected-work"><div class="selected-thumb" id="selected-thumb"><span>✦</span></div><div><strong id="selected-title">尚未选择作品</strong><span id="selected-date">图案图层</span></div></div>
+            <p class="form-message hidden" id="direct-artwork-note">直接合成使用整幅原图，构图和图层参数已锁定。</p>
             <div class="field"><label class="check-field"><input type="checkbox" id="visible" checked disabled><span>图层可见</span></label></div>
             <div class="range-field"><div><label for="scale">图案尺寸</label><output id="scale-output">100%</output></div><input type="range" id="scale" min="10" max="200" value="100" disabled></div>
             <div class="range-field"><div><label for="opacity">透明度</label><output id="opacity-output">100%</output></div><input type="range" id="opacity" min="0" max="100" value="100" disabled></div>
@@ -121,6 +123,8 @@
             </div>
             <div class="properties-divider"></div>
             <div class="source-info"><span class="tiny-label">厂家模板来源</span><div><span>UV 生产画布</span><strong>1618 × 3289 px · 500 DPI</strong></div><div><span>成品样机</span><strong>原始 PSD · 8 个场景</strong></div></div>
+            <button class="button-secondary full-button hidden" id="use-direct-fit" type="button">用原图直接合成</button>
+            <div class="form-message hidden" id="direct-fit-message" role="status"></div>
             <button class="button-secondary full-button" id="reuse-work" disabled>使用已保存图案重渲染</button>
             <button class="button-primary full-button" id="open-delivery" disabled>导出生产文件与商品图　→</button>
           </aside>
@@ -211,6 +215,7 @@
             <div class="field"><label for="delivery-artwork">选择作品</label><select id="delivery-artwork"><option value="">选择已保存作品</option></select></div>
             <div class="field"><label for="product-id">商品 ID</label><input id="product-id" placeholder="例如 CASE-001"></div>
             <div class="delivery-contents"><strong>交付包内容</strong><span>500 DPI 生产 TIFF</span><span>合成检查 PNG</span><span>8 张商品场景 JPG</span><span>交付参数清单 JSON</span></div>
+            <p class="form-message error hidden" id="delivery-composition-message" role="status"></p>
             <button class="button-primary full-button" id="export-button">打包并下载</button><div class="form-message" id="delivery-message" role="status"></div>
           </section>
           <section class="panel delivery-note"><div class="delivery-icon">⇩</div><h2>文件在本机生成</h2><p>生产图、场景 JPG 和清单保存在工作台的交付目录。下载包内使用商品 ID 统一命名，场景图只替换印花，不包含在生产 TIFF 中。</p><div class="note-spec"><span>印刷画布</span><strong>1618 × 3289 px</strong><span>分辨率</span><strong>500 DPI</strong><span>商品预览</span><strong>8 张 JPG</strong></div></section>
