@@ -74,6 +74,30 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(body["size"], "2K")
         self.assertNotIn("images", body)
 
+    def test_seedream_recognizes_only_explicit_concurrency_rejections(self):
+        model = "seedream-image-v5.0-pro"
+        for message, error_type in (
+            ("GenerateImage task reached the maximum concurrency.", providers.ProviderConcurrencyLimit),
+            ("Daily rate limit exceeded.", ValueError),
+        ):
+            with self.subTest(message=message):
+                response = FakeResponse(
+                    {"error": {"code": "RateLimitExceeded", "message": message, "request_id": "req-capacity"}},
+                    status_code=429,
+                    headers={"Retry-After": "12"},
+                )
+                with patch.object(providers.requests, "post", return_value=response) as post:
+                    with self.assertRaises(error_type) as caught:
+                        providers.generate_image(
+                            "tokenhub_seedream", providers.TOKENHUB_BASE_URL, model, "key", "prompt",
+                            reference_image=tiny_png(),
+                        )
+                self.assertIs(type(caught.exception), error_type)
+                self.assertIn("req-capacity", str(caught.exception))
+                if isinstance(caught.exception, providers.ProviderConcurrencyLimit):
+                    self.assertEqual(caught.exception.retry_after, 12)
+                post.assert_called_once()
+
     def test_seedream_sends_a_single_reference_to_the_full_frame_generation_endpoint(self):
         model = "seedream-image-v5.0-pro"
         reference = tiny_png()

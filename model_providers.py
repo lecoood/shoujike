@@ -209,6 +209,34 @@ def format_api_error(response: requests.Response) -> str:
     return f"HTTP {response.status_code}：{response.text[:600].strip() or response.reason}"
 
 
+class ProviderConcurrencyLimit(ValueError):
+    def __init__(self, message: str, *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _generation_response_error(response: requests.Response, model: str) -> ValueError:
+    message = format_api_error(response)
+    if response.status_code == 429 and model == PROVIDER_OPTIONS["tokenhub_seedream"]["model"]:
+        try:
+            payload = response.json()
+            detail = payload.get("error", payload) if isinstance(payload, dict) else None
+        except ValueError:
+            detail = None
+        if isinstance(detail, dict) and (
+            str(detail.get("code") or detail.get("type")).casefold() == "ratelimitexceeded"
+            and "generateimage task reached the maximum concurrency" in str(detail.get("message", "")).casefold()
+        ):
+            try:
+                retry_after = float(response.headers.get("Retry-After", ""))
+            except ValueError:
+                retry_after = None
+            if retry_after is not None and (not math.isfinite(retry_after) or retry_after < 0):
+                retry_after = None
+            return ProviderConcurrencyLimit(message, retry_after=retry_after)
+    return ValueError(message)
+
+
 def _image_from_url(url: str) -> Image.Image:
     response = requests.get(url, timeout=60)
     response.raise_for_status()
@@ -290,7 +318,7 @@ def _submit_sync(
 ) -> Image.Image:
     response = requests.post(endpoint, headers=headers, json=payload, timeout=(15, 180), stream=stream)
     if not response.ok:
-        raise ValueError(format_api_error(response))
+        raise _generation_response_error(response, payload["model"])
     if stream and "text/event-stream" in response.headers.get("content-type", "").lower():
         for raw_line in response.iter_lines(decode_unicode=True):
             if not raw_line:

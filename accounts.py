@@ -359,6 +359,15 @@ class AccountStore:
         with self.connection() as db:
             self._active(self._account(db, account_id), billing)
 
+    def restore_rejected_charge(self, job_id, round_number):
+        with self.connection(write=True) as db:
+            updated = db.execute(
+                "UPDATE charges SET state='reserved' WHERE job_id=? AND round=? AND state='in_flight'",
+                (job_id, round_number),
+            )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "任务费用预留已关闭。")
+
     def settle(self, job_id, round_number, actual, estimate, failed=False):
         amount = money(actual) if actual is not None else (estimate or 0)
         state = "actual" if actual is not None else ("unknown" if failed or estimate is None else "estimated")

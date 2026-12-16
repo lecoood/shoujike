@@ -8,12 +8,14 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import socket
 import stat
 import tempfile
 import threading
+import time
 import uuid
 import webbrowser
 import zipfile
@@ -40,6 +42,7 @@ from accounts import AccountStore, BEIJING, email_address, money, now, status as
 
 from model_providers import (
     PROVIDER_OPTIONS,
+    ProviderConcurrencyLimit,
     direct_generation_size,
     format_api_error,
     generate_image,
@@ -91,6 +94,7 @@ WEB_DIR = APP_ROOT / "web"
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
 MAX_GENERATION_WORKERS = 5
+REFERENCE_MAX_PROVIDER_RETRIES = 10
 GENERATION_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_GENERATION_WORKERS,
     thread_name_prefix="imprint-generation",
@@ -977,6 +981,52 @@ def _verify_job_active():
         accounts().check_job(ACCOUNT.get()["id"], _job_billing())
 
 
+def _provider_retry_delay(attempt: int, retry_after: float | None) -> float:
+    backoff = min(60, 5 * 2 ** (attempt - 1))
+    return max(backoff, retry_after or 0) + random.uniform(0, 3)
+
+
+def _generate_for_job(job_id, body, profile, api_key, reference_image):
+    retry_count = 0
+    while True:
+        estimate = _start_charge(job_id, 1, profile)
+        actual = None
+
+        def record_cost(amount):
+            nonlocal actual
+            actual = amount
+
+        options = {"report_cost": record_cost} if ACCOUNT.get() else {}
+        if reference_image is not None:
+            options["reference_image"] = reference_image
+        try:
+            image = generate_image(
+                profile.provider_type, profile.base_url, profile.model, api_key, body["enriched_prompt"],
+                output_size=body["output_size"], **options,
+            )
+        except ProviderConcurrencyLimit as exc:
+            if ACCOUNT.get():
+                accounts().restore_rejected_charge(job_id, 1)
+            if reference_image is None:
+                raise
+            if retry_count >= REFERENCE_MAX_PROVIDER_RETRIES or (exc.retry_after or 0) > 120:
+                _update_job(job_id, retryable_provider_limit=True)
+                raise
+            retry_count += 1
+            _update_job(
+                job_id, stage="waiting_provider_capacity", retry_count=retry_count,
+                message="模型并发名额暂满，正在等待后重试。",
+            )
+            time.sleep(_provider_retry_delay(retry_count, exc.retry_after))
+            _update_job(job_id, stage="generating", message="正在重新请求模型。")
+        except Exception:
+            _settle_charge(job_id, 1, actual, estimate, failed=True)
+            raise
+        else:
+            _settle_charge(job_id, 1, actual, estimate)
+            return image
+
+
 def _run_generation(
     job_id: str, body: dict[str, Any], profile: ModelProfile, api_key: str, reference_file: BinaryIO | None = None,
 ) -> None:
@@ -989,23 +1039,7 @@ def _run_generation(
         if reference_file is not None:
             with reference_file:
                 reference_image = reference_file.read()
-        estimate = _start_charge(job_id, 1, profile)
-        actual = None
-        def record_cost(amount):
-            nonlocal actual
-            actual = amount
-        try:
-            options = {"report_cost": record_cost} if ACCOUNT.get() else {}
-            if reference_image is not None:
-                options["reference_image"] = reference_image
-            image = generate_image(
-                profile.provider_type, profile.base_url, profile.model, api_key, body["enriched_prompt"],
-                output_size=body["output_size"], **options,
-            )
-        except Exception:
-            _settle_charge(job_id, 1, actual, estimate, failed=True)
-            raise
-        _settle_charge(job_id, 1, actual, estimate)
+        image = _generate_for_job(job_id, body, profile, api_key, reference_image)
         image = ImageOps.exif_transpose(image)
         artwork_id = uuid.uuid4().hex
         folder = _artwork_folder(artwork_id, create=True)

@@ -18,6 +18,7 @@ import uvicorn
 from PIL import Image, ImageDraw
 
 import web_server
+from model_providers import ProviderConcurrencyLimit
 
 
 class BrowserWorkbenchApiTests(unittest.TestCase):
@@ -1097,6 +1098,140 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         usage = store.member_usage(account_id)
         self.assertEqual(usage["daily_used"], 1)
         self.assertEqual(usage["spent_rmb"], 0.5)
+
+    def shared_reference_account(self):
+        self.save_seedream_profile()
+        settings = web_server.load_json(web_server.SETTINGS_PATH, {})
+        settings["profiles"][0].update(estimated_cost_rmb=0.25, max_cost_rmb=0.6)
+        web_server.save_json(web_server.SETTINGS_PATH, settings)
+        store = web_server.accounts()
+        store.initialize()
+        email = "capacity@example.test"
+        password = "example-password-123"
+        invite = store.invite(email, 7, None, "shared", 10, 2_000_000, ["seedream-test"], False)
+        store.redeem(invite, password, "activate")
+        cookies = {web_server.SESSION_COOKIE: store.login(email, password, "tests")}
+        return store, store.members()[0]["id"], cookies
+
+    def submit_reference_fixture(self, cookies):
+        image = io.BytesIO()
+        Image.new("RGB", (96, 96), "green").save(image, format="PNG")
+        response = self.request(
+            "POST", "/api/generations/reference", headers={"Origin": self.base_url}, cookies=cookies,
+            data={
+                "profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0],
+                "placement": web_server.PLACEMENT_OPTIONS[0], "submission_id": str(uuid.uuid4()),
+            },
+            files={"file": ("capacity.png", image.getvalue(), "image/png")},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["job_id"]
+
+    def test_reference_concurrency_rejection_waits_and_reuses_job_and_reservation(self):
+        store, account_id, cookies = self.shared_reference_account()
+        waiting = threading.Event()
+        resume = threading.Event()
+        update = web_server._update_job
+        submitted_references = []
+
+        def observe_job_update(job_id, **values):
+            update(job_id, **values)
+            if values.get("stage") == "waiting_provider_capacity":
+                waiting.set()
+                if not resume.wait(10):
+                    raise TimeoutError("Reference worker was not released")
+
+        def mocked_image(*_args, report_cost, output_size, reference_image):
+            self.assertEqual(output_size, "1504x3008")
+            self.assertTrue(reference_image)
+            submitted_references.append(reference_image)
+            if len(submitted_references) == 1:
+                raise ProviderConcurrencyLimit("RateLimitExceeded · request capacity-1", retry_after=3)
+            report_cost(0.5)
+            return Image.new("RGB", (64, 128), "navy")
+
+        with (
+            patch.object(web_server, "generate_image", side_effect=mocked_image),
+            patch.object(web_server, "_provider_retry_delay", return_value=0) as delay,
+            patch.object(web_server, "_update_job", side_effect=observe_job_update),
+            patch.object(web_server, "_render_artwork_scene"),
+        ):
+            job_id = self.submit_reference_fixture(cookies)
+            try:
+                self.assertTrue(waiting.wait(5))
+                listed_jobs = self.request("GET", "/api/generations", cookies=cookies).json()
+                self.assertEqual(len(listed_jobs), 1)
+                self.assertEqual(listed_jobs[0]["job_id"], job_id)
+                self.assertEqual(listed_jobs[0]["stage"], "waiting_provider_capacity")
+                self.assertEqual(listed_jobs[0]["retry_count"], 1)
+                usage = store.member_usage(account_id)
+                self.assertEqual(usage["daily_used"], 1)
+                self.assertEqual(usage["spent_rmb"], 0)
+                self.assertEqual(usage["reserved_rmb"], 0.6)
+                self.assertEqual([charge["state"] for charge in usage["charges"]], ["reserved"])
+            finally:
+                resume.set()
+                job = self.wait_for_generation(job_id, cookies=cookies)
+
+        self.assertEqual(job["status"], "succeeded", job)
+        self.assertEqual(job["job_id"], job_id)
+        self.assertTrue(job["artwork_id"])
+        self.assertEqual(len(submitted_references), 2)
+        self.assertEqual(submitted_references[0], submitted_references[1])
+        delay.assert_called_once_with(1, 3)
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["daily_used"], 1)
+        self.assertEqual(usage["spent_rmb"], 0.5)
+        self.assertEqual(usage["reserved_rmb"], 0)
+        self.assertEqual([charge["state"] for charge in usage["charges"]], ["actual"])
+
+    def test_reference_concurrency_retries_are_bounded_and_release_reservation(self):
+        store, account_id, cookies = self.shared_reference_account()
+        with (
+            patch.object(web_server, "REFERENCE_MAX_PROVIDER_RETRIES", 2),
+            patch.object(web_server, "_provider_retry_delay", return_value=0),
+            patch.object(web_server, "generate_image", side_effect=[
+                ProviderConcurrencyLimit(f"RateLimitExceeded · request capacity-{attempt}")
+                for attempt in range(1, 4)
+            ]) as generate,
+            patch.object(web_server, "_render_artwork_scene") as render,
+        ):
+            job = self.wait_for_generation(self.submit_reference_fixture(cookies), cookies=cookies)
+
+        self.assertEqual(job["status"], "failed", job)
+        self.assertEqual(job["retry_count"], 2)
+        self.assertTrue(job["retryable_provider_limit"])
+        self.assertIn("capacity-3", job["message"])
+        self.assertFalse(job["artwork_id"])
+        self.assertEqual(generate.call_count, 3)
+        render.assert_not_called()
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["daily_used"], 1)
+        self.assertEqual(usage["spent_rmb"], 0)
+        self.assertEqual(usage["reserved_rmb"], 0)
+        self.assertEqual([charge["state"] for charge in usage["charges"]], ["released"])
+
+    def test_reference_does_not_retry_ambiguous_timeouts_or_unrelated_rate_limits(self):
+        store, account_id, cookies = self.shared_reference_account()
+        for error in (requests.Timeout("accepted request timed out"), ValueError("HTTP 429：RateLimitExceeded：Daily limit")):
+            with (
+                self.subTest(error=error),
+                patch.object(web_server, "_provider_retry_delay", return_value=0) as delay,
+                patch.object(web_server, "generate_image", side_effect=error) as generate,
+                patch.object(web_server, "_render_artwork_scene") as render,
+            ):
+                job = self.wait_for_generation(self.submit_reference_fixture(cookies), cookies=cookies)
+                self.assertEqual(job["status"], "failed", job)
+                self.assertIn(str(error), job["message"])
+                self.assertFalse(job["artwork_id"])
+                generate.assert_called_once()
+                delay.assert_not_called()
+                render.assert_not_called()
+
+        usage = store.member_usage(account_id)
+        self.assertEqual(usage["daily_used"], 2)
+        self.assertEqual(usage["reserved_rmb"], 0)
+        self.assertEqual([charge["state"] for charge in usage["charges"]], ["unknown", "unknown"])
 
     def test_reference_read_and_reuse_require_artwork_ownership(self):
         self.save_seedream_profile()
