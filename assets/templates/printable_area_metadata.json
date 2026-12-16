@@ -24,6 +24,9 @@
     255
   ],
   "subject_margin_px": 23,
-  "reserved_top_fraction": 0.35,
-  "note": "The PDF numeric boundary was not available in the local extraction tools. This mask is a visual estimate from the user-supplied reference image, not a vendor-measured production polygon."
+  "reserved_top_fraction": 0,
+  "note": "Printable area and camera keep-out are separate. The camera geometry is an approximate reference mapping; production export must remain blocked until manufacturer confirms exact dimensions and safety margin.",
+  "camera_exclusion_mask": "camera_exclusion_area_1132x2264.json",
+  "camera_exclusion_rule": "entire yellow rounded rectangle, including inner red area and lens openings, is excluded",
+  "camera_exclusion_measurement_status": "visual_estimate_from_user_reference_not_vendor_confirmed"
 }
