@@ -513,8 +513,9 @@ def _artwork_folder(artwork_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", artwork_id):
         raise HTTPException(status_code=400, detail="作品编号格式无效。")
     root = _scoped(PROJECT_DIR).resolve()
-    folder = (root / artwork_id).resolve()
-    if folder.parent != root:
+    candidate = root / artwork_id
+    folder = candidate.resolve()
+    if candidate.is_symlink() or folder.parent != root:
         raise HTTPException(status_code=400, detail="作品路径无效。")
     return folder
 
@@ -628,7 +629,6 @@ def _print_preview_lock(artwork_id: str) -> threading.Lock:
 
 def _ensure_print_preview(artwork: Artwork, version: str, overlay: bool = False) -> Path:
     folder = _artwork_folder(artwork.artwork_id) / "previews"
-    folder.mkdir(parents=True, exist_ok=True)
     suffix = "_overlay" if overlay else ""
     output_path = folder / f"print_{version}{suffix}.png"
     if output_path.is_file():
@@ -636,10 +636,12 @@ def _ensure_print_preview(artwork: Artwork, version: str, overlay: bool = False)
     with _print_preview_lock(artwork.artwork_id):
         if output_path.is_file():
             return output_path
+        _load_artwork(artwork.artwork_id)
         with Image.open(artwork.image_path) as source:
             canvas = fit_print_canvas(source, artwork)
         if overlay:
             canvas.alpha_composite(_template_overlay())
+        folder.mkdir(parents=True, exist_ok=True)
         temporary = output_path.with_suffix(".png.tmp")
         canvas.save(temporary, format="PNG", optimize=True)
         temporary.replace(output_path)
@@ -965,10 +967,10 @@ def _run_generation(job_id: str, body: dict[str, Any], profile: ModelProfile, ap
             render_mode="direct",
             composition_check={"status": "pending", "message": "原图已保存，正在检查主体位置。"},
         )
-        _save_artwork(artwork)
         _update_job(job_id, stage="checking_composition", progress=5, artwork_id=artwork_id,
                     message=artwork.composition_check["message"])
         with _print_preview_lock(artwork_id):
+            _save_artwork(artwork)
             artwork.composition_check = validate_direct_artwork(image)
             _save_artwork(artwork)
         if _direct_artwork_is_blocked(artwork):
@@ -1062,6 +1064,7 @@ def _create_customer_artwork(
     validation: dict[str, Any],
 ) -> Artwork:
     artwork_id = uuid.uuid4().hex
+    _update_job(job["job_id"], artwork_id=artwork_id)
     folder = _artwork_folder(artwork_id)
     folder.mkdir(parents=True, exist_ok=True)
     image_path = folder / "artwork.png"
@@ -1834,13 +1837,25 @@ def save_draft(body: dict[str, Any]):
         "artwork_id": str(body.get("artwork_id", ""))[:100],
     }
     with SETTINGS_LOCK:
+        if value["artwork_id"]:
+            try:
+                _load_artwork(value["artwork_id"])
+            except HTTPException:
+                value["artwork_id"] = ""
         save_json(_scoped(USER_DIR) / "current_draft.json", value)
     return value
 
 
 @app.get("/api/artworks")
 def list_artworks():
-    return [_public_artwork(artwork) for artwork in _all_artworks()]
+    results = []
+    for artwork in _all_artworks():
+        try:
+            results.append(_public_artwork(artwork))
+        except FileNotFoundError:
+            # A concurrent deletion can remove a project after the directory listing.
+            continue
+    return results
 
 
 @app.get("/api/artworks/{artwork_id}")
@@ -1883,6 +1898,34 @@ def print_preview(artwork_id: str, overlay: bool = False):
 def update_artwork(artwork_id: str, body: dict[str, Any]):
     with _print_preview_lock(artwork_id):
         return _update_artwork(artwork_id, body)
+
+
+@app.delete("/api/artworks/{artwork_id}", status_code=204, response_class=Response)
+def delete_artwork(artwork_id: str):
+    folder = _artwork_folder(artwork_id)
+    _load_artwork(artwork_id)
+    lock = _print_preview_lock(artwork_id)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="作品正在处理，请稍后再删除。")
+    try:
+        _load_artwork(artwork_id)
+        with JOBS_LOCK:
+            if any(job.get("artwork_id") == artwork_id and job["status"] in {"queued", "running"}
+                   for job in JOBS.values()):
+                raise HTTPException(status_code=409, detail="作品正在生成，请等待任务结束后删除。")
+        try:
+            shutil.rmtree(folder)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="作品文件删除失败，请刷新作品列表后重试。") from exc
+        with SETTINGS_LOCK:
+            draft_path = _scoped(USER_DIR) / "current_draft.json"
+            draft = load_json(draft_path, {})
+            if isinstance(draft, dict) and draft.get("artwork_id") == artwork_id:
+                draft["artwork_id"] = ""
+                save_json(draft_path, draft)
+    finally:
+        lock.release()
+    return Response(status_code=204)
 
 
 def _update_artwork(artwork_id, body):
@@ -2047,7 +2090,7 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
     export_root = _scoped(EXPORT_DIR)
     export_folder = export_root / (uuid.uuid4().hex if ACCOUNT.get() else product_id)
     export_folder.mkdir(parents=True, exist_ok=True)
-    _ensure_artwork_previews_current(artwork)
+    _ensure_artwork_previews_unlocked(artwork)
     preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
     production_path = export_folder / f"{product_id}_print.tif"
     production.save(production_path, format="TIFF", dpi=(PRINT_DPI, PRINT_DPI), compression="tiff_lzw")
@@ -2096,14 +2139,15 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
 
 @app.post("/api/artworks/{artwork_id}/export")
 def export_artwork(artwork_id: str, body: dict[str, Any]):
-    artwork = _load_artwork(artwork_id)
-    product_id = str(body.get("product_id", "")).strip()
-    if not product_id or len(safe_name(product_id)) > 120:
-        raise HTTPException(status_code=400, detail="请填写不超过 120 个文件名字符的商品 ID。")
-    try:
-        zip_path = _create_delivery(artwork, product_id)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with _print_preview_lock(artwork_id):
+        artwork = _load_artwork(artwork_id)
+        product_id = str(body.get("product_id", "")).strip()
+        if not product_id or len(safe_name(product_id)) > 120:
+            raise HTTPException(status_code=400, detail="请填写不超过 120 个文件名字符的商品 ID。")
+        try:
+            zip_path = _create_delivery(artwork, product_id)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"product_id": safe_name(product_id), "download_url": f"/api/exports/{zip_path.name}"}
 
 

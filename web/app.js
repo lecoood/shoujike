@@ -14,6 +14,8 @@ const state = {
   draftTimer: null,
   transformTimer: null,
   convertingArtworkId: null,
+  deletingArtworkIds: new Set(),
+  deletedArtworkIds: new Set(),
   exporting: false,
 };
 const $ = (id) => document.getElementById(id);
@@ -565,7 +567,7 @@ function renderSelectedArtwork() {
 }
 
 async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
-  if (!artworkId) return;
+  if (!artworkId || state.deletingArtworkIds.has(artworkId) || state.deletedArtworkIds.has(artworkId)) return false;
   try {
     let artwork = state.artworks.find((item) => item.artwork_id === artworkId)
       || await api(`/api/artworks/${encodeURIComponent(artworkId)}`);
@@ -575,6 +577,7 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
       artwork = await api(`/api/artworks/${encodeURIComponent(artworkId)}/previews`, { method: "POST", body: "{}" });
       state.artworks = state.artworks.map((item) => item.artwork_id === artwork.artwork_id ? artwork : item);
     }
+    if (state.deletingArtworkIds.has(artworkId) || state.deletedArtworkIds.has(artworkId)) return false;
     state.selectedArtwork = artwork;
     setMessage("direct-fit-message", "");
     $("direct-fit-message").classList.add("hidden");
@@ -587,8 +590,10 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
       updateDirectModelNote();
       saveDraft();
     }
+    return true;
   } catch (error) {
-    showToast(error.message);
+    if (!state.deletedArtworkIds.has(artworkId)) showToast(error.message);
+    return false;
   }
 }
 
@@ -600,6 +605,7 @@ async function useSavedOriginalForDirectFit() {
   setMessage("direct-fit-message", "正在检查原图的比例和主体范围…");
   try {
     const converted = await api(`/api/artworks/${encodeURIComponent(artwork.artwork_id)}/direct-fit`, { method: "POST" });
+    if (state.deletedArtworkIds.has(artwork.artwork_id)) return;
     state.artworks = state.artworks.map((item) => item.artwork_id === converted.artwork_id ? converted : item);
     if (state.selectedArtwork?.artwork_id === converted.artwork_id) {
       state.selectedArtwork = converted;
@@ -662,7 +668,7 @@ async function renderPreviews() {
     renderSelectedArtwork();
     showToast("8 张场景预览已更新");
   } catch (error) {
-    setMessage("design-message", error.message, "error");
+    if (state.selectedArtwork === artwork) setMessage("design-message", error.message, "error");
   } finally {
     button.textContent = "重新渲染 8 张";
     button.disabled = !state.selectedArtwork || compositionBlocksDelivery(state.selectedArtwork) || retrievalOnly();
@@ -687,7 +693,7 @@ async function renderOneScene(index) {
     }
     showToast(`场景 ${String(index).padStart(2, "0")} 已重新渲染`);
   } catch (error) {
-    setMessage("design-message", error.message, "error");
+    if (state.selectedArtwork === artwork) setMessage("design-message", error.message, "error");
   }
 }
 
@@ -712,6 +718,7 @@ function generationStatusLabel(job) {
 function renderGenerationJobs() {
   const container = $("generation-jobs");
   const jobs = [...state.generationJobs].sort((left, right) => right.created_at.localeCompare(left.created_at));
+  const savedArtworkIds = new Set(state.artworks.map((artwork) => artwork.artwork_id));
   container.classList.toggle("hidden", jobs.length === 0);
   container.innerHTML = jobs.map((job) => {
     const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
@@ -724,7 +731,7 @@ function renderGenerationJobs() {
     const validation = customer && job.validation && Object.keys(job.validation).length
       ? `<div class="job-cost">\u5b89\u5168\u533a\u5916\u4e3b\u4f53 ${((Number(job.validation.outside_safe_ratio) || 0) * 100).toFixed(2)}% \u00b7 \u5c3a\u5bf8${job.validation.within_size_cap ? "\u901a\u8fc7" : "\u672a\u901a\u8fc7"}</div>`
       : "";
-    const openArtwork = terminal && job.artwork_id
+    const openArtwork = terminal && savedArtworkIds.has(job.artwork_id)
       ? `<button class="button-secondary small-button" data-open-generated-artwork="${escapeHtml(job.artwork_id)}">\u6253\u5f00\u4f5c\u54c1</button>`
       : "";
     const openRecord = customer && job.intake_id
@@ -740,8 +747,7 @@ function renderGenerationJobs() {
   }).join("");
   container.querySelectorAll("[data-open-generated-artwork]").forEach((button) => {
     button.addEventListener("click", async () => {
-      await selectArtwork(button.dataset.openGeneratedArtwork);
-      setScreen("design");
+      if (await selectArtwork(button.dataset.openGeneratedArtwork)) setScreen("design");
     });
   });
 }
@@ -846,10 +852,47 @@ async function createGeneration() {
 }
 
 async function loadArtworks() {
-  state.artworks = await api("/api/artworks");
+  const artworks = await api("/api/artworks");
+  state.artworks = artworks.filter((artwork) => !state.deletedArtworkIds.has(artwork.artwork_id));
   updateArtworkStats();
   renderArtworks();
+  renderGenerationJobs();
   fillDeliverySelect();
+}
+
+async function deleteArtwork(artworkId) {
+  if (retrievalOnly() || state.deletingArtworkIds.has(artworkId)) return;
+  const artwork = state.artworks.find((item) => item.artwork_id === artworkId);
+  if (!artwork) return;
+  const title = artwork.title || "未命名作品";
+  if (!window.confirm(`永久删除作品“${title}”？\n\n此操作会删除作品原图和预览图，无法恢复。已生成的交付 ZIP 和客户来图处理记录会保留。`)) return;
+
+  state.deletingArtworkIds.add(artworkId);
+  renderArtworks();
+  try {
+    await api(`/api/artworks/${encodeURIComponent(artworkId)}`, { method: "DELETE" });
+    state.deletedArtworkIds.add(artworkId);
+    state.artworks = state.artworks.filter((item) => item.artwork_id !== artworkId);
+    if (state.selectedArtwork?.artwork_id === artworkId) {
+      window.clearTimeout(state.transformTimer);
+      state.selectedArtwork = null;
+      state.openSceneIndex = 0;
+      if ($("scene-dialog").open) $("scene-dialog").close();
+      $("scene-large").removeAttribute("src");
+      $("direct-fit-message").classList.add("hidden");
+      renderSelectedArtwork();
+      saveDraft();
+    }
+    updateArtworkStats();
+    renderGenerationJobs();
+    fillDeliverySelect();
+    showToast("作品已删除");
+  } catch (error) {
+    showToast(`删除作品失败。${error.message}`);
+  } finally {
+    state.deletingArtworkIds.delete(artworkId);
+    renderArtworks();
+  }
 }
 
 function renderArtworks() {
@@ -863,19 +906,26 @@ function renderArtworks() {
         <p>${escapeHtml(artwork.prompt)}</p>
         <div class="art-meta"><span>${escapeHtml(artwork.model)}</span><span>${escapeHtml(new Date(artwork.created_at).toLocaleDateString("zh-CN"))}</span></div>
         ${compositionBlocksDelivery(artwork) ? `<p class="form-message error">${escapeHtml(compositionIssue(artwork))}</p>` : ""}
-        <div class="art-actions"><button class="button-secondary" data-open-artwork="${escapeHtml(artwork.artwork_id)}">打开作品</button>${retrievalOnly() || compositionBlocksDelivery(artwork) ? "" : `<button class="button-primary" data-reuse-artwork="${escapeHtml(artwork.artwork_id)}">复用并渲染</button>`}</div>
+        <div class="art-actions">
+          <button class="button-secondary" data-open-artwork="${escapeHtml(artwork.artwork_id)}">打开作品</button>
+          ${retrievalOnly() || compositionBlocksDelivery(artwork) ? "" : `<button class="button-primary" data-reuse-artwork="${escapeHtml(artwork.artwork_id)}">复用并渲染</button>`}
+          ${retrievalOnly() ? "" : `<button type="button" class="button-danger" data-delete-artwork="${escapeHtml(artwork.artwork_id)}" aria-label="删除作品 ${escapeHtml(artwork.title || "未命名作品")}"${state.deletingArtworkIds.has(artwork.artwork_id) ? " disabled" : ""}>${state.deletingArtworkIds.has(artwork.artwork_id) ? "删除中…" : "删除"}</button>`}
+        </div>
       </div>
     </article>`).join("");
   $("artwork-empty").classList.toggle("hidden", visible.length > 0);
   grid.classList.toggle("hidden", visible.length === 0);
   grid.querySelectorAll("[data-open-artwork]").forEach((element) => element.addEventListener("click", async () => {
-    await selectArtwork(element.dataset.openArtwork);
-    setScreen("design");
+    if (await selectArtwork(element.dataset.openArtwork)) setScreen("design");
   }));
   grid.querySelectorAll("[data-reuse-artwork]").forEach((element) => element.addEventListener("click", async () => {
-    await selectArtwork(element.dataset.reuseArtwork);
-    setScreen("design");
-    renderPreviews();
+    if (await selectArtwork(element.dataset.reuseArtwork)) {
+      setScreen("design");
+      renderPreviews();
+    }
+  }));
+  grid.querySelectorAll("[data-delete-artwork]").forEach((element) => element.addEventListener("click", () => {
+    deleteArtwork(element.dataset.deleteArtwork);
   }));
 }
 

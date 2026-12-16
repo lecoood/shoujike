@@ -8,6 +8,7 @@ import time
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -107,6 +108,21 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 return job
             time.sleep(0.1)
         self.fail(f"Generation did not finish: {job_id}")
+
+    def save_artwork_fixture(self, artwork_id, *, account_id=None, passed=True):
+        root = web_server.PROJECT_DIR
+        if account_id:
+            root = root / "members" / account_id
+        folder = root / artwork_id
+        folder.mkdir(parents=True)
+        image_path = folder / "artwork.png"
+        Image.new("RGB", (64, 128), "red").save(image_path)
+        artwork = web_server.Artwork(
+            artwork_id, artwork_id, "image prompt", "demo", "demo", "demo", "细腻纹理", [], "满版", "now", str(image_path),
+            render_mode="direct", composition_check={"status": "passed" if passed else "out_of_bounds"},
+        )
+        web_server.save_json(folder / "artwork.json", asdict(artwork))
+        return folder
 
     def test_local_workbench_serves_template_and_rejects_non_local_host(self):
         page = self.request("GET", "/")
@@ -925,6 +941,111 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertEqual(self.request("GET", artwork_url).json()["previews"], after["previews"])
         generate.assert_not_called()
         self.assertEqual(image_path.read_bytes(), original)
+
+    def test_delete_artwork_removes_saved_files_and_clears_only_draft_selection(self):
+        folder = self.save_artwork_fixture("remove-me")
+        kept = self.save_artwork_fixture("keep-me")
+        blocked = self.save_artwork_fixture("blocked-image", passed=False)
+        scene_base = folder / "previews" / web_server.DIRECT_RENDERER_VERSION
+        scene_base.mkdir(parents=True)
+        (scene_base / "renderer_version.txt").write_text(web_server.DIRECT_RENDERER_VERSION, encoding="ascii")
+        for index in range(1, 9):
+            Image.new("RGB", (64, 64), "blue").save(scene_base / f"scene_{index:02d}.png")
+        web_server.EXPORT_DIR.mkdir()
+        package = web_server.EXPORT_DIR / "existing.zip"
+        package.write_bytes(b"previously exported package")
+        intake = web_server.PROJECT_DIR / "intake_existing"
+        intake.mkdir()
+        (intake / "original.png").write_bytes(b"older customer input")
+        draft = {"prompt": "保留这段描述", "style": "细腻纹理", "placement": "满版", "artwork_id": "remove-me"}
+        self.request("PUT", "/api/draft", json=draft).raise_for_status()
+
+        artwork_url = "/api/artworks/remove-me"
+        recorded = self.request("GET", artwork_url)
+        self.assertEqual(recorded.status_code, 200, recorded.text)
+        source_url = recorded.json()["image_url"]
+        preview_url = recorded.json()["previews"][0]["url"]
+        print_url = f"{artwork_url}/print-preview.png"
+        for url in (source_url, preview_url, print_url):
+            self.assertEqual(self.request("GET", url).status_code, 200)
+
+        deleted = self.request("DELETE", artwork_url)
+        self.assertEqual(deleted.status_code, 204, deleted.text)
+        self.assertEqual(deleted.content, b"")
+        self.assertFalse(folder.exists())
+        self.assertTrue(kept.is_dir())
+        self.assertEqual(self.request("GET", "/api/exports/existing.zip").content, b"previously exported package")
+        self.assertEqual((intake / "original.png").read_bytes(), b"older customer input")
+        self.assertEqual(self.request("GET", "/api/draft").json(), {**draft, "artwork_id": ""})
+        stale_save = self.request("PUT", "/api/draft", json=draft)
+        self.assertEqual(stale_save.status_code, 200, stale_save.text)
+        self.assertEqual(stale_save.json(), {**draft, "artwork_id": ""})
+        for url in (artwork_url, source_url, preview_url, print_url):
+            with self.subTest(url=url):
+                self.assertEqual(self.request("GET", url).status_code, 404)
+        self.assertEqual(self.request("DELETE", artwork_url).status_code, 404)
+        self.assertEqual(self.request("DELETE", "/api/artworks/blocked-image").status_code, 204)
+        self.assertFalse(blocked.exists())
+        listing = self.request("GET", "/api/artworks")
+        self.assertEqual([item["artwork_id"] for item in listing.json()], ["keep-me"])
+
+    def test_delete_artwork_is_scoped_to_active_account(self):
+        store = web_server.accounts()
+        store.initialize()
+        password = "example-password-123"
+        for email in ("one@example.test", "two@example.test"):
+            link = store.invite(email, 7, None, "own", 10, 0, [], False)
+            store.redeem(link, password, "activate")
+        members = {member["email"]: member["id"] for member in store.members()}
+        one = members["one@example.test"]
+        two = members["two@example.test"]
+        source = self.save_artwork_fixture("owned-by-one", account_id=one)
+        retained = self.save_artwork_fixture("owned-by-two", account_id=two)
+        same_identifier = self.save_artwork_fixture("owned-by-one", account_id=two)
+        headers = {"Origin": self.base_url}
+        login = self.request("POST", "/api/auth/login", headers=headers, json={
+            "email": "one@example.test", "password": password,
+        })
+        self.assertEqual(login.status_code, 200, login.text)
+        cookies = login.cookies
+        self.assertEqual(self.request("DELETE", "/api/artworks/owned-by-one", headers=headers).status_code, 401)
+        self.assertEqual(self.request("DELETE", "/api/artworks/owned-by-one", cookies=cookies).status_code, 403)
+        foreign = self.request("DELETE", "/api/artworks/owned-by-two", headers=headers, cookies=cookies)
+        self.assertEqual(foreign.status_code, 404, foreign.text)
+        self.assertTrue(retained.exists())
+
+        with store.connection(write=True) as db:
+            db.execute("UPDATE accounts SET expires_at=? WHERE id=?", (web_server.now() - 1, one))
+        own_url = "/api/artworks/owned-by-one"
+        denied = self.request("DELETE", own_url, headers=headers, cookies=cookies)
+        self.assertEqual(denied.status_code, 403, denied.text)
+        self.assertTrue(source.exists())
+        store.change_member(one, "renew", 7)
+        allowed = self.request("DELETE", own_url, headers=headers, cookies=cookies)
+        self.assertEqual(allowed.status_code, 204, allowed.text)
+        self.assertFalse(source.exists())
+        self.assertTrue(same_identifier.exists())
+
+    def test_delete_artwork_rejects_active_generation_and_preview_writes(self):
+        artwork_id = "busy-artwork"
+        folder = self.save_artwork_fixture(artwork_id)
+        artwork_url = f"/api/artworks/{artwork_id}"
+        job_id = "busy-artwork-job"
+        with web_server.JOBS_LOCK:
+            web_server.JOBS[job_id] = {"job_id": job_id, "artwork_id": artwork_id, "status": "running"}
+        try:
+            rejected = self.request("DELETE", artwork_url)
+            self.assertEqual(rejected.status_code, 409, rejected.text)
+            self.assertTrue(folder.exists())
+        finally:
+            with web_server.JOBS_LOCK:
+                web_server.JOBS.pop(job_id, None)
+        with web_server._print_preview_lock(artwork_id):
+            rejected = self.request("DELETE", artwork_url)
+            self.assertEqual(rejected.status_code, 409, rejected.text)
+            self.assertTrue(folder.exists())
+        self.assertEqual(self.request("DELETE", artwork_url).status_code, 204)
+        self.assertFalse(folder.exists())
 
     def test_generation_queue_runs_at_most_five_and_starts_waiting_job(self):
         self.save_seedream_profile()
