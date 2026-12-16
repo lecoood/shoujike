@@ -94,6 +94,7 @@ WEB_DIR = APP_ROOT / "web"
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
 MAX_GENERATION_WORKERS = 5
+MAX_REFERENCE_GENERATION_SLOTS = 5
 REFERENCE_MAX_PROVIDER_RETRIES = 10
 GENERATION_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_GENERATION_WORKERS,
@@ -329,7 +330,10 @@ async def local_only(request: Request, call_next):
     path = request.url.path
     try:
         _ensure_local_request(request)
+        reference_account = request.headers.get("X-Imprint-Reference-Account") if path.startswith("/api/generations") else None
         if not account_mode():
+            if reference_account is not None and reference_account != "local":
+                raise HTTPException(403, "登录账号已变更，请刷新后继续提交参考图。")
             if path.startswith(("/api/auth/", "/api/admin/")) and path != "/api/auth/session":
                 raise HTTPException(404, "账号功能未启用。")
             return await call_next(request)
@@ -353,6 +357,8 @@ async def local_only(request: Request, call_next):
                 raise HTTPException(403, "请从工作台页面提交操作。")
         account = await run_in_threadpool(accounts().session, request.cookies.get(SESSION_COOKIE))
         token = ACCOUNT.set(account)
+        if account and reference_account is not None and reference_account != account["id"]:
+            raise HTTPException(403, "登录账号已变更，请刷新后继续提交参考图。")
         if path not in {"/api/auth/session", "/api/auth/login", "/api/auth/logout", "/api/auth/redeem"}:
             if not account:
                 raise HTTPException(401, "请先登录。")
@@ -969,24 +975,43 @@ def _find_generation_job_unlocked(job_id: str) -> dict[str, Any] | None:
     return dict(job) if job is not None else None
 
 
+def _reference_slots_available_unlocked() -> int:
+    occupied = sum(
+        1 for job in JOBS.values()
+        if job.get("job_type") == "reference_image"
+        and job["status"] in {"queued", "running"}
+        and job["stage"] != "rendering_previews"
+    )
+    return max(0, MAX_REFERENCE_GENERATION_SLOTS - occupied)
+
+
+def _require_reference_slot_unlocked() -> None:
+    if not _reference_slots_available_unlocked():
+        raise HTTPException(
+            409,
+            detail={"code": "reference_slots_full", "message": "参考图生图槽位已满，等待空位后再提交。"},
+        )
+
+
 def _queue_job(job, profile, worker, *args, prepare=None, reference_file=None):
     account = ACCOUNT.get()
-    if account:
-        _, ceiling = _job_cost(profile, repair=job.get("job_type") == "customer_image")
     with JOBS_LOCK:
         if job.get("submission_id"):
             existing = _find_generation_job_unlocked(job["job_id"])
             if existing is not None:
                 reference_file.close()
                 return existing
+        if reference_file is not None:
+            _require_reference_slot_unlocked()
         if account:
+            _, ceiling = _job_cost(profile, repair=job.get("job_type") == "customer_image")
             accounts().submit(account["id"], job, ceiling, _job_billing())
         JOBS[job["job_id"]] = job
     try:
         if prepare:
             prepare()
         if reference_file is not None:
-            # Reference jobs start immediately. The executor below serves text and customer-image tasks.
+            # Reference jobs already hold a slot. The executor serves text and customer-image tasks.
             threading.Thread(
                 target=copy_context().run,
                 args=(_run_reference_job, worker, job["job_id"], args, reference_file),
@@ -2229,10 +2254,16 @@ def _write_reference_png(upload: UploadFile, output: BinaryIO) -> None:
             if min(width, height) <= 14 or width * height > CUSTOMER_IMAGE_MAX_PIXELS:
                 raise HTTPException(status_code=413, detail="参考图宽高须大于 14 px，总像素数最多 3000 万。")
             if not 1 / 16 <= width / height <= 16:
-                raise HTTPException(status_code=422, detail="参考图宽高比须在 1:16 到 16:1 之间。")
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "invalid_reference_file", "message": "参考图宽高比须在 1:16 到 16:1 之间。"},
+                )
             normalized = _normalize_customer_image(source)
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise HTTPException(status_code=400, detail="无法读取参考图，请换一张图片。") from exc
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_reference_file", "message": "无法读取参考图，请换一张图片。"},
+        ) from exc
     if normalized.getchannel("A").getextrema() == (255, 255):
         normalized = normalized.convert("RGB")
     normalized.info.clear()
@@ -2270,12 +2301,14 @@ def _submit_generation(body: dict[str, Any], *, upload: UploadFile | None = None
     submission_id = str(body.get("submission_id") or "").strip() if reference else ""
     if submission_id:
         submission_id, job_id = _reference_submission(submission_id)
-        with JOBS_LOCK:
-            existing = _find_generation_job_unlocked(job_id)
-        if existing is not None:
-            return _generation_receipt(existing)
     else:
         job_id = uuid.uuid4().hex
+    if reference:
+        with JOBS_LOCK:
+            existing = _find_generation_job_unlocked(job_id) if submission_id else None
+            if existing is not None:
+                return _generation_receipt(existing)
+            _require_reference_slot_unlocked()
     if not prompt and not reference:
         raise HTTPException(status_code=400, detail="请填写图案提示词。")
     profile_id = str(body.get("profile_id", ""))
@@ -2361,6 +2394,12 @@ def list_generations():
             if job.get("reference_name") and job.get("status") not in {"queued", "running"}
         ][:100]
     return sorted(active_jobs, key=lambda job: job.get("created_at", "")) + recent_references
+
+
+@app.get("/api/generations/reference-slots")
+def reference_generation_slots():
+    with JOBS_LOCK:
+        return {"limit": MAX_REFERENCE_GENERATION_SLOTS, "available": _reference_slots_available_unlocked()}
 
 
 @app.get("/api/generations/submission/{submission_id}")

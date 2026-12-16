@@ -7,7 +7,8 @@
   <title>印物工作台 · 天眼阶梯</title>
   <link rel="stylesheet" href="/static/style.css?v=20261216.7">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
-  <script defer src="/static/app.js?v=20261216.7"></script>
+  <script defer src="/static/reference_queue.js?v=20261216.8"></script>
+  <script defer src="/static/app.js?v=20261216.8"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -81,9 +82,10 @@
                 <button class="text-button hidden" id="clear-references" type="button">清空</button>
               </div>
               <input class="hidden" id="reference-file" type="file" multiple accept="image/jpeg,image/png,image/webp,image/tiff,.jpg,.jpeg,.png,.webp,.tif,.tiff" aria-label="选择参考图">
-              <p class="reference-hint">可多选平面图案或手机壳照片，也可连续按 Ctrl+V 粘贴。补充描述可留空。</p>
+              <p class="reference-hint">可多选图片或连续按 Ctrl+V 粘贴。待提交图片保存在当前浏览器，模型有空位时自动补交。补充描述可留空。</p>
               <ul class="reference-list hidden" id="reference-list" aria-label="已添加的参考图"></ul>
               <p class="reference-count hidden" id="reference-count" role="status"></p>
+              <p class="reference-count" id="reference-queue-message" role="status"></p>
             </div>
             <div class="field-row">
               <div class="field"><label for="style">绘画方式</label><select id="style"></select></div>

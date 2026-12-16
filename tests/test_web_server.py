@@ -1030,7 +1030,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             invalid = self.request("POST", "/api/generations/reference", data=fields,
                                    files={"file": ("broken.png", b"invalid png", "image/png")})
             self.assertTrue(400 <= invalid.status_code < 500, invalid.text)
-            self.assertTrue(invalid.json()["detail"])
+            self.assertEqual(invalid.json()["detail"]["code"], "invalid_reference_file")
             settings = web_server.load_json(web_server.SETTINGS_PATH, {})
             settings["profiles"][0].update(provider_type="tokenhub_hy", model="hy-image-v3.5-preview")
             web_server.save_json(web_server.SETTINGS_PATH, settings)
@@ -1045,11 +1045,14 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertIn("参考图", unsupported.json()["detail"])
             queue.assert_not_called()
 
-    def test_six_reference_uploads_generate_at_once_and_keep_their_own_images(self):
+    def test_reference_slots_refill_before_preview_completion_and_keep_each_image(self):
         self.save_seedream_profile()
+        release_first = threading.Event()
         release = threading.Event()
         release_rendering = threading.Event()
-        all_started = threading.Event()
+        five_started = threading.Event()
+        sixth_started = threading.Event()
+        first_rendering = threading.Event()
         two_rendering = threading.Event()
         third_rendering = threading.Event()
         received_lock = threading.Lock()
@@ -1057,6 +1060,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         rendered = {}
         active_renders = 0
         submissions = {}
+        slots_path = "/api/generations/reference-slots"
+        first_color = (42, 80, 40)
         fields = {"profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}
         preview = self.request("POST", "/api/prompt-preview", json={**fields, "reference": True})
         self.assertEqual(preview.status_code, 200, preview.text)
@@ -1070,9 +1075,12 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 color = source.getpixel((0, 0))
             with received_lock:
                 received.add(color)
+                if len(received) == 5:
+                    five_started.set()
                 if len(received) == 6:
-                    all_started.set()
-            if not release.wait(15):
+                    sixth_started.set()
+            release_model = release_first if color == first_color else release
+            if not release_model.wait(15):
                 raise TimeoutError("Reference worker was not released")
             return Image.new("RGB", (64, 128), color)
 
@@ -1082,6 +1090,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             with received_lock:
                 rendered.setdefault(color, []).append(calibration["index"])
                 active_renders += 1
+                if color == first_color:
+                    first_rendering.set()
                 if active_renders == 2:
                     two_rendering.set()
                 if active_renders > 2:
@@ -1094,42 +1104,71 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 with received_lock:
                     active_renders -= 1
 
+        inputs = []
+        for index in range(6):
+            image = io.BytesIO()
+            color = (42, 80, 40 + index)
+            Image.new("RGB", (96, 96), color).save(image, format="PNG")
+            inputs.append((str(uuid.uuid4()), f"art-{index}.png", color, image.getvalue()))
+
+        def submit(item):
+            submission_id, name, _color, content = item
+            return self.request(
+                "POST", "/api/generations/reference", data={**fields, "submission_id": submission_id},
+                files={"file": (name, content, "image/png")},
+            )
+
+        def accept(item, response):
+            submission_id, name, color, _content = item
+            self.assertEqual(response.status_code, 200, response.text)
+            job = response.json()
+            submissions[job["job_id"]] = (submission_id, name, color)
+            self.assertEqual(job["submission_id"], submission_id)
+            self.assertEqual(job["reference_name"], name)
+            return job["job_id"]
+
         with (
             patch.object(web_server, "generate_image", side_effect=mocked_image) as generate,
             patch.object(web_server, "render_scene", side_effect=mocked_scene),
         ):
             try:
-                for index in range(6):
-                    submission_id = str(uuid.uuid4())
-                    color = (42, 80, 40 + index)
-                    name = f"art-{index}.png"
-                    image = io.BytesIO()
-                    Image.new("RGB", (96, 96), color).save(image, format="PNG")
-                    response = self.request(
-                        "POST", "/api/generations/reference", data={**fields, "submission_id": submission_id},
-                        files={"file": (name, image.getvalue(), "image/png")},
-                    )
-                    self.assertEqual(response.status_code, 200, response.text)
-                    job = response.json()
-                    submissions[job["job_id"]] = (submission_id, name, color)
-                    self.assertEqual(job["submission_id"], submission_id)
-                    self.assertEqual(job["reference_name"], name)
+                self.assertEqual(self.request("GET", slots_path).json(), {"limit": 5, "available": 5})
+                first_job = accept(inputs[0], submit(inputs[0]))
+                for item in inputs[1:5]:
+                    accept(item, submit(item))
 
-                self.assertTrue(all_started.wait(5), "All six reference jobs should reach the model before releasing any")
+                self.assertTrue(five_started.wait(5), "The first five reference jobs should reach the model")
+                self.assertEqual(self.request("GET", slots_path).json(), {"limit": 5, "available": 0})
+                denied = submit(inputs[5])
+                self.assertEqual(denied.status_code, 409, denied.text)
+                self.assertEqual(denied.json()["detail"]["code"], "reference_slots_full")
+                self.assertEqual(self.request("GET", f"/api/generations/submission/{inputs[5][0]}").status_code, 404)
+                self.assertEqual(accept(inputs[0], submit(inputs[0])), first_job)
+                self.assertEqual(generate.call_count, 5)
                 active = self.request("GET", "/api/generations").json()
                 self.assertEqual({job["job_id"] for job in active}, set(submissions))
                 self.assertTrue(all(job["stage"] == "generating" for job in active), active)
+
+                release_first.set()
+                self.assertTrue(first_rendering.wait(5), "The first artwork should start its scene previews")
+                work = self.request("GET", f"/api/generations/{first_job}").json()
+                self.assertEqual(work["stage"], "rendering_previews")
+                self.assertEqual(self.request("GET", f"/api/artworks/{work['artwork_id']}").status_code, 200)
+                self.assertEqual(self.request("GET", slots_path).json(), {"limit": 5, "available": 1})
+                accept(inputs[5], submit(inputs[5]))
+                self.assertTrue(sixth_started.wait(5), "A sixth job should generate while the first still renders")
+                self.assertEqual(self.request("GET", slots_path).json(), {"limit": 5, "available": 0})
+
                 release.set()
                 self.assertTrue(two_rendering.wait(5), "Two local renderers should accept work")
                 self.assertFalse(third_rendering.wait(0.4), "Local rendering should run at most two scenes at a time")
-                active = self.request("GET", "/api/generations").json()
-                work = next(job for job in active if job["artwork_id"])
-                self.assertEqual(self.request("GET", f"/api/artworks/{work['artwork_id']}").status_code, 200)
             finally:
+                release_first.set()
                 release.set()
                 release_rendering.set()
                 jobs = {job_id: self.wait_for_generation(job_id) for job_id in submissions}
 
+            self.assertEqual(self.request("GET", slots_path).json(), {"limit": 5, "available": 5})
             self.assertEqual(generate.call_count, 6)
             self.assertTrue(all(call.args[4] == prompt for call in generate.call_args_list))
             artwork_ids = set()
@@ -1149,6 +1188,89 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 self.assertEqual(rendered[color], list(range(1, 9)))
                 self.assertTrue(all(scene["ready"] for scene in artwork["previews"]))
             self.assertEqual(len(artwork_ids), 6)
+
+    def test_reference_slots_are_global_and_full_admission_does_not_reserve_budget(self):
+        store, owner_id, owner = self.shared_reference_account(budget=10_000_000)
+        email = "another-capacity@example.test"
+        password = "example-password-123"
+        invite = store.invite(email, 7, None, "shared", 10, 2_000_000, ["seedream-test"], False)
+        store.redeem(invite, password, "activate")
+        other_id = next(member["id"] for member in store.members() if member["email"] == email)
+        other = {web_server.SESSION_COOKIE: store.login(email, password, "tests")}
+        origin = {"Origin": self.base_url}
+        fields = {"profile_id": "seedream-test", "style": web_server.STYLE_OPTIONS[0], "placement": "满版"}
+        saved_id = "saved-capacity-reference"
+        folder = self.save_artwork_fixture(saved_id, account_id=other_id)
+        source = Image.new("RGB", (96, 96), "green")
+        source.save(folder / "reference.png")
+        metadata = web_server.load_json(folder / "artwork.json", {})
+        metadata["reference_name"] = "saved-reference.png"
+        web_server.save_json(folder / "artwork.json", metadata)
+        uploaded = (folder / "reference.png").read_bytes()
+        release = threading.Event()
+        jobs = []
+        slots_path = "/api/generations/reference-slots"
+
+        def continue_model(*_args, report_cost, **_kwargs):
+            if not release.wait(15):
+                raise TimeoutError("Reference worker was not released")
+            report_cost(0.5)
+            return Image.new("RGB", (64, 128), "navy")
+
+        def submit_upload(submission_id):
+            return self.request(
+                "POST", "/api/generations/reference", headers=origin, cookies=owner,
+                data={**fields, "submission_id": submission_id},
+                files={"file": ("upload.png", uploaded, "image/png")},
+            )
+
+        def submit_saved(submission_id):
+            return self.request(
+                "POST", "/api/generations", headers=origin, cookies=other,
+                json={**fields, "submission_id": submission_id, "reference_artwork_id": saved_id},
+            )
+
+        with (
+            patch.object(web_server, "generate_image", side_effect=continue_model) as generate,
+            patch.object(web_server, "_render_artwork_scene"),
+        ):
+            try:
+                self.assertEqual(self.request("GET", slots_path).status_code, 401)
+                for _ in range(4):
+                    jobs.append((self.submit_reference_fixture(owner), owner))
+                for cookies in (owner, other):
+                    self.assertEqual(self.request("GET", slots_path, cookies=cookies).json(), {"limit": 5, "available": 1})
+
+                upload_id, saved_submission_id = (str(uuid.uuid4()) for _ in range(2))
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    upload = workers.submit(submit_upload, upload_id)
+                    saved = workers.submit(submit_saved, saved_submission_id)
+                    contenders = [
+                        (upload.result(), upload_id, owner, owner_id, 4),
+                        (saved.result(), saved_submission_id, other, other_id, 0),
+                    ]
+                for result, _submission_id, cookies, _account_id, _previous in contenders:
+                    if result.status_code == 200:
+                        jobs.append((result.json()["job_id"], cookies))
+                self.assertEqual(sorted(item[0].status_code for item in contenders), [200, 409])
+                for result, submission_id, cookies, account_id, previous in contenders:
+                    accepted = result.status_code == 200
+                    usage = store.member_usage(account_id)
+                    expected = previous + int(accepted)
+                    self.assertEqual(usage["daily_used"], expected)
+                    self.assertEqual(len(usage["charges"]), expected)
+                    self.assertAlmostEqual(usage["reserved_rmb"], expected * 0.6)
+                    if not accepted:
+                        self.assertEqual(result.json()["detail"]["code"], "reference_slots_full")
+                        self.assertEqual(self.request(
+                            "GET", f"/api/generations/submission/{submission_id}", cookies=cookies,
+                        ).status_code, 404)
+                    self.assertEqual(self.request("GET", slots_path, cookies=cookies).json(), {"limit": 5, "available": 0})
+            finally:
+                release.set()
+                for job_id, cookies in jobs:
+                    self.wait_for_generation(job_id, cookies=cookies)
+            self.assertEqual(generate.call_count, 5)
 
     def test_reference_submission_retry_is_account_scoped_and_charges_once(self):
         self.save_seedream_profile()
@@ -1220,7 +1342,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(usage["daily_used"], 1)
         self.assertEqual(usage["spent_rmb"], 0.5)
 
-    def shared_reference_account(self):
+    def shared_reference_account(self, *, budget=2_000_000):
         self.save_seedream_profile()
         settings = web_server.load_json(web_server.SETTINGS_PATH, {})
         settings["profiles"][0].update(estimated_cost_rmb=0.25, max_cost_rmb=0.6)
@@ -1229,7 +1351,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         store.initialize()
         email = "capacity@example.test"
         password = "example-password-123"
-        invite = store.invite(email, 7, None, "shared", 10, 2_000_000, ["seedream-test"], False)
+        invite = store.invite(email, 7, None, "shared", 10, budget, ["seedream-test"], False)
         store.redeem(invite, password, "activate")
         cookies = {web_server.SESSION_COOKIE: store.login(email, password, "tests")}
         return store, store.members()[0]["id"], cookies
@@ -1285,6 +1407,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 self.assertEqual(listed_jobs[0]["job_id"], job_id)
                 self.assertEqual(listed_jobs[0]["stage"], "waiting_provider_capacity")
                 self.assertEqual(listed_jobs[0]["retry_count"], 1)
+                slots = self.request("GET", "/api/generations/reference-slots", cookies=cookies)
+                self.assertEqual(slots.json(), {"limit": 5, "available": 4})
                 usage = store.member_usage(account_id)
                 self.assertEqual(usage["daily_used"], 1)
                 self.assertEqual(usage["spent_rmb"], 0)
@@ -1324,6 +1448,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertTrue(job["retryable_provider_limit"])
         self.assertIn("capacity-3", job["message"])
         self.assertFalse(job["artwork_id"])
+        slots = self.request("GET", "/api/generations/reference-slots", cookies=cookies)
+        self.assertEqual(slots.json(), {"limit": 5, "available": 5})
         self.assertEqual(generate.call_count, 3)
         render.assert_not_called()
         usage = store.member_usage(account_id)
