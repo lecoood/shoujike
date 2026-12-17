@@ -11,13 +11,56 @@ import app
 from workbench_core import (
     _make_background_plate,
     check_direct_artwork_format,
+    composite_reference_subject,
     fit_without_cropping,
+    prepare_reference_subject,
     segment_customer_subject,
     validate_customer_image,
 )
 
 
 class PrintWorkflowTests(unittest.TestCase):
+    def test_reference_prompt_requests_full_bleed_background_matching_the_preserved_subject(self):
+        prompt = app.build_image_prompt(
+            "",
+            "平面插画",
+            "满版",
+            "seedream-image-v5.0-pro",
+            direct=True,
+            reference=True,
+        )
+        for requirement in (
+            "参考画布 1132 × 2264 px，比例 1:2",
+            "主体由工作台从原图保留后合成",
+            "根据参考图主体的颜色、材质、纹理和主题设计协调背景",
+            "只画背景，不重画或添加主体、文字、标志",
+            "背景连续铺满四边，不留白边、纯白底和大块空白",
+            "除非用户明确要求白底",
+        ):
+            self.assertIn(requirement, prompt)
+        self.assertLessEqual(len(prompt), 600)
+
+    def test_reference_subject_composites_original_cutout_over_generated_background(self):
+        source = Image.new("RGBA", (100, 140), (255, 255, 255, 255))
+        ImageDraw.Draw(source).ellipse((25, 25, 75, 95), fill=(224, 177, 52, 255))
+        subject_mask = Image.new("L", source.size, 0)
+        ImageDraw.Draw(subject_mask).ellipse((25, 25, 75, 95), fill=255)
+
+        overlay = prepare_reference_subject(
+            source,
+            subject_mask,
+            (25, 25, 76, 96),
+            (1504, 3008),
+        )
+        result = composite_reference_subject(Image.new("RGB", (1504, 3008), (16, 24, 42)), overlay)
+
+        self.assertEqual(result.size, (1504, 3008))
+        self.assertEqual(result.getpixel((0, 0))[:3], (16, 24, 42))
+        self.assertEqual(result.getpixel((1503, 3007))[:3], (16, 24, 42))
+        colors = np.asarray(result.convert("RGB"))
+        self.assertGreater(np.count_nonzero((colors[:, :, 0] > 200) & (colors[:, :, 1] > 140)), 1000)
+        self.assertLess(np.count_nonzero(np.all(colors == (255, 255, 255), axis=2)), 20)
+
     def test_image_prompt_protects_camera_crop_zone_and_honors_explicit_upper_placement(self):
         default_prompt = app.build_image_prompt("一只白色猫咪", "平面插画", "满版")
         self.assertIn("1132 × 2264 px", default_prompt)

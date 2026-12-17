@@ -75,6 +75,7 @@ from workbench_core import (
     build_image_prompt,
     build_template_overlay,
     check_direct_artwork_format,
+    composite_reference_subject,
     compose_customer_subject,
     ensure_scenes,
     fit_print_canvas,
@@ -83,6 +84,7 @@ from workbench_core import (
     load_calibrations,
     load_json,
     model_profile_from_data,
+    prepare_reference_subject,
     render_scene,
     resolve_direct_artwork_review,
     safe_name,
@@ -1193,11 +1195,40 @@ def _run_generation(
     placement = body["placement"]
     try:
         reference_image = None
+        reference_source = None
+        subject_overlay = None
         if reference_file is not None:
             with reference_file:
                 reference_image = reference_file.read()
+        if reference_image is not None:
+            _update_job(
+                job_id,
+                stage="preparing_subject",
+                progress=2,
+                message="正在识别参考图主体并安排印刷构图。",
+            )
+            with Image.open(io.BytesIO(reference_image)) as opened:
+                reference_source = ImageOps.exif_transpose(opened).convert("RGBA")
+            subject_mask, subject_bounds, _confidence = segment_customer_subject(reference_source)
+            output_width, output_height = map(int, body["output_size"].split("x", 1))
+            subject_overlay = prepare_reference_subject(
+                reference_source,
+                subject_mask,
+                subject_bounds,
+                (output_width, output_height),
+            )
+            _update_job(
+                job_id,
+                stage="generating",
+                progress=5,
+                message="主体已保留，正在生成与主体协调的满版背景。",
+            )
         image = _generate_for_job(job_id, body, profile, api_key, reference_image)
         image = ImageOps.exif_transpose(image)
+        composition_check = check_direct_artwork_format(image)
+        if subject_overlay is not None and composition_check["status"] != "incompatible":
+            image = composite_reference_subject(image, subject_overlay)
+            composition_check = check_direct_artwork_format(image)
         artwork_id = uuid.uuid4().hex
         folder = _artwork_folder(artwork_id, create=True)
         image_path = folder / "artwork.png"
@@ -1219,7 +1250,7 @@ def _run_generation(
             created_at=datetime.now().isoformat(timespec="seconds"),
             image_path=str(image_path),
             render_mode="direct",
-            composition_check=check_direct_artwork_format(image),
+            composition_check=composition_check,
             reference_name=reference_name,
         )
         with _print_preview_lock(artwork_id):

@@ -65,6 +65,14 @@ DIRECT_COMPOSITION_GUIDANCE = (
     "背景自然连续铺满四边。只画平面印花，不画参考线、遮罩颜色、手机壳或镜头。"
     "上述限制优先于大特写、主体靠上、标志放顶部或其他会导致越界的描述。"
 )
+REFERENCE_BACKGROUND_GUIDANCE = (
+    f"参考画布 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px，比例 1:2。"
+    "参考图主体由工作台从原图保留后合成，你只为主体创作协调的印花背景层。"
+    "根据参考图主体的颜色、材质、纹理和主题设计协调背景，让背景与主体整体风格一致。"
+    "只画背景，不重画或添加主体、文字、标志。背景连续铺满四边，不留白边、纯白底和大块空白。"
+    "默认避免大块纯白，除非用户明确要求白底。不要画手机壳、镜头孔、展示样机或水印。"
+)
+
 SCENE_NAMES = [
     "正面酒红手持", "花瓶侧握", "黑壳斜握", "象牙白平铺",
     "酒红斜握", "咖色正面手持", "白壳多指手持", "黑壳近景手持",
@@ -167,6 +175,8 @@ def build_image_prompt(
             f"绘画方式：{style}。构图：{placement}。{AUTO_PALETTE_GUIDANCE}",
             DIRECT_COMPOSITION_GUIDANCE,
         )
+        if reference:
+            instructions = (REFERENCE_BACKGROUND_GUIDANCE,)
         custom_prompt = prompt.strip()
         enriched = "\n".join((custom_prompt, *instructions) if custom_prompt or not reference else instructions)
         if model.strip().lower() == PROVIDER_OPTIONS["tokenhub_seedream"]["model"] and len(enriched) > SEEDREAM_PROMPT_MAX_CHARS:
@@ -523,6 +533,71 @@ def compose_customer_subject(
     keep_mask.paste(subject.getchannel("A"), (subject_left, subject_top))
     keep_mask = keep_mask.filter(ImageFilter.MaxFilter(15))
     return background, keep_mask
+
+
+def prepare_reference_subject(
+    source: Image.Image,
+    subject_mask: Image.Image,
+    subject_bounds: tuple[int, int, int, int],
+    target_size: tuple[int, int],
+) -> Image.Image:
+    """Create a transparent, safe-area placement of the original reference subject."""
+    source = ImageOps.exif_transpose(source).convert("RGBA")
+    subject_alpha = ImageChops.multiply(subject_mask.convert("L"), source.getchannel("A"))
+    subject = source.crop(subject_bounds)
+    subject.putalpha(subject_alpha.crop(subject_bounds))
+
+    with Image.open(SUBJECT_SAFE_AREA_MASK) as safe_image:
+        safe_pixels = np.asarray(
+            safe_image.convert("L").resize(target_size, Image.Resampling.NEAREST)
+        ) > 0
+    safe_y, safe_x = np.where(safe_pixels)
+    if not len(safe_x):
+        raise ValueError("找不到可用的主体安全区域，无法安放参考图主体。")
+
+    target_width, target_height = target_size
+    safe_left, safe_right = int(safe_x.min()), int(safe_x.max()) + 1
+    safe_top, safe_bottom = int(safe_y.min()), int(safe_y.max()) + 1
+    max_width = min(safe_right - safe_left, round(target_width * 0.60))
+    max_height = min(safe_bottom - safe_top, round(target_height * 0.31))
+    scale = min(max_width / subject.width, max_height / subject.height)
+    scaled_size = (max(1, round(subject.width * scale)), max(1, round(subject.height * scale)))
+    subject = subject.resize(scaled_size, Image.Resampling.LANCZOS)
+
+    subject_bottom = min(round(target_height * 0.90), safe_bottom)
+    subject_left = round((safe_left + safe_right - subject.width) / 2)
+    subject_top = subject_bottom - subject.height
+    for _ in range(80):
+        alpha = np.asarray(subject.getchannel("A")) > 0
+        right = subject_left + subject.width
+        bottom = subject_top + subject.height
+        fits_canvas = (
+            subject_left >= 0 and subject_top >= 0
+            and right <= target_width and bottom <= target_height
+        )
+        fits_safe_area = False
+        if fits_canvas:
+            placed = np.zeros_like(safe_pixels)
+            placed[subject_top:bottom, subject_left:right] = alpha
+            fits_safe_area = not np.any(placed & ~safe_pixels)
+        if fits_safe_area:
+            overlay = Image.new("RGBA", target_size, (0, 0, 0, 0))
+            overlay.alpha_composite(subject, (subject_left, subject_top))
+            return overlay
+
+        scaled_size = (max(1, round(subject.width * 0.96)), max(1, round(subject.height * 0.96)))
+        subject = subject.resize(scaled_size, Image.Resampling.LANCZOS)
+        subject_left = round((safe_left + safe_right - subject.width) / 2)
+        subject_top = subject_bottom - subject.height
+
+    raise ValueError("参考图主体无法完整放入打印安全区域。")
+
+
+def composite_reference_subject(background: Image.Image, subject_overlay: Image.Image) -> Image.Image:
+    """Place the preserved source subject over a full-canvas generated background."""
+    background = fit_without_cropping(background, subject_overlay.size).convert("RGB").convert("RGBA")
+    background.alpha_composite(subject_overlay)
+    return background
 
 
 def validate_customer_image(

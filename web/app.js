@@ -1025,12 +1025,14 @@ function generationStatusLabel(job) {
   if (unconfirmedReference(job)) return "模型接收未确认";
   if (job.status === "failed") return "\u5931\u8d25";
   const stages = {
+    preparing_subject: "\u8bc6\u522b\u5e76\u5b89\u653e\u4e3b\u4f53",
     segmenting: "\u8bc6\u522b\u4e3b\u4f53",
     editing: "AI \u4fee\u6574",
     validating: "\u5b89\u5168\u533a\u6821\u9a8c",
     rendering_previews: "\u751f\u6210\u5370\u5237\u7a3f\u4e0e\u573a\u666f\u56fe",
   };
   if (job.job_type === "customer_image") return stages[job.stage] || "\u6765\u56fe\u5904\u7406\u4e2d";
+  if (job.stage === "preparing_subject") return stages.preparing_subject;
   if (job.stage === "waiting_provider_capacity") return "等待模型空位";
   if (job.stage === "waiting_provider_connection") return "等待自动重试";
   if (job.stage === "checking_composition") return "检查原图画幅";
