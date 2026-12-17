@@ -8,6 +8,7 @@ from PIL import Image, ImageChops, ImageDraw
 from unittest.mock import patch
 
 import app
+import workbench_core as core
 from workbench_core import (
     _make_background_plate,
     check_direct_artwork_format,
@@ -20,6 +21,51 @@ from workbench_core import (
 
 
 class PrintWorkflowTests(unittest.TestCase):
+    def test_prompt_guidance_is_valid_utf8_chinese(self):
+        prompt_constants = (
+            core.AUTO_PALETTE_GUIDANCE,
+            core.CAMERA_SAFE_COMPOSITION_GUIDANCE,
+            core.DIRECT_COMPOSITION_GUIDANCE,
+            core.REFERENCE_IMAGE_GUIDANCE,
+        )
+        for guidance in prompt_constants:
+            with self.subTest(guidance=guidance[:24]):
+                self.assertNotIn("?", guidance)
+                self.assertNotIn("\ufffd", guidance)
+
+        reference_prompt = app.build_image_prompt(
+            "", "平面插画", "满版", "seedream-image-v5.0-pro", direct=True, reference=True,
+        )
+        direct_prompt = app.build_image_prompt(
+            "蓝金赛车，车身和轮胎完整", "平面插画", "满版", "seedream-image-v5.0-pro", direct=True,
+        )
+        for prompt in (reference_prompt, direct_prompt):
+            with self.subTest(prompt=prompt[:24]):
+                self.assertNotIn("?", prompt)
+                self.assertNotIn("\ufffd", prompt)
+
+        for requirement in ("参考图", "壳面", "平面印花", "手机壳商品照", "摄像头", "铺满四边"):
+            self.assertIn(requirement, reference_prompt)
+        for requirement in ("主体", "黄色安全线", "镜头", "背景"):
+            self.assertIn(requirement, direct_prompt)
+        self.assertLessEqual(len(reference_prompt), 600)
+
+        prompt_with_question = app.build_image_prompt(
+            "参考图上的字样是问句吗？请保留。",
+            "平面插画",
+            "满版",
+            "seedream-image-v5.0-pro",
+            direct=True,
+            reference=True,
+        )
+        self.assertIn("字样是问句吗？", prompt_with_question)
+
+        with patch.object(core, "REFERENCE_IMAGE_GUIDANCE", "损坏???"):
+            with self.assertRaisesRegex(ValueError, "编码损坏"):
+                core.build_image_prompt(
+                    "", "平面插画", "满版", "seedream-image-v5.0-pro", direct=True, reference=True,
+                )
+
     def test_reference_prompt_reconstructs_one_subject_and_avoids_camera_area(self):
         prompt = app.build_image_prompt(
             "",
@@ -30,18 +76,16 @@ class PrintWorkflowTests(unittest.TestCase):
             reference=True,
         )
         for requirement in (
-            "只提取并重绘参考图上的壳面印花，参考照片仅作印花内容来源，严禁复现整张照片或商品样机",
-            "最终只输出一张 1:2 竖向矩形平面印花",
-            "背景从中心连续铺满到四边和四角，无白边、留白、边框或圆角框",
-            "严禁出现手机、白色手机壳、壳体轮廓/圆角、镜头模组/孔、闪光灯、按键、手、透视、投影、反光、展示台、照片边框、按钮或任何 UI",
-            "镜头或手遮住的印花按周围纹理补齐",
-            "保留印花主主体、姿态、配色、装饰、可辨文字与标志，除非用户明确要求修改",
-            "同一主体默认只留最大版本，删除小副本",
-            "用户明确要求多个主体时遵从",
-            "参考画布 1132 × 2264 px",
-            "主体完整落在紫色打印区与黄色安全框内",
-            "顶部40%和左上摄像头对应区只放背景与非关键装饰",
-            "背景风格协调并满铺四边",
+            "最高优先级：只提取参考图中壳面已印刷的图案，重绘为满版平面印花，不复现手机壳商品照",
+            "只输出完整、无边框、铺满四边的 1:2 竖向矩形印花",
+            "禁止出现手机、手机壳、白色壳体、壳边、圆角、摄像头模组、镜头孔、闪光灯、按键、手、透视、投影、阴影、反光、白边、照片边框、展示场景或界面",
+            "镜头遮挡处用相邻印花纹理补齐",
+            "同一主体只保留最大一个，删除重复小副本",
+            "保留印花原有主体、配色、装饰及可辨文字标志",
+            "参考构图画布 1132 × 2264 px（1:2）",
+            "主体完整位于紫色打印区与黄色安全框",
+            "顶部40%和左上摄像头对应区只放背景",
+            "结尾优先级：忽略参考照中的手机硬件，最终只生成无壳、无镜头的平面印花",
             "绘画方式：平面插画",
         ):
             self.assertIn(requirement, prompt)

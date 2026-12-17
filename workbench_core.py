@@ -66,14 +66,16 @@ DIRECT_COMPOSITION_GUIDANCE = (
     "上述限制优先于大特写、主体靠上、标志放顶部或其他会导致越界的描述。"
 )
 REFERENCE_IMAGE_GUIDANCE = (
-    "只提取并重绘参考图上的壳面印花，参考照片仅作印花内容来源，严禁复现整张照片或商品样机。"
-    "最终只输出一张 1:2 竖向矩形平面印花，背景从中心连续铺满到四边和四角，无白边、留白、边框或圆角框。"
-    "严禁出现手机、白色手机壳、壳体轮廓/圆角、镜头模组/孔、闪光灯、按键、手、透视、投影、反光、展示台、照片边框、按钮或任何 UI。"
-    "镜头或手遮住的印花按周围纹理补齐。保留印花主主体、姿态、配色、装饰、可辨文字与标志，除非用户明确要求修改。"
-    "同一主体默认只留最大版本，删除小副本；用户明确要求多个主体时遵从。"
-    f"参考画布 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px。"
-    "主体完整落在紫色打印区与黄色安全框内，宽≤60%、高≤31%、横向20%–80%、纵向40%–90%，底边靠近90%。"
-    "顶部40%和左上摄像头对应区只放背景与非关键装饰。背景风格协调并满铺四边。"
+    "最高优先级：只提取参考图中壳面已印刷的图案，重绘为满版平面印花，不复现手机壳商品照。"
+    "只输出完整、无边框、铺满四边的 1:2 竖向矩形印花。"
+    "禁止出现手机、手机壳、白色壳体、壳边、圆角、摄像头模组、镜头孔、闪光灯、按键、手、透视、投影、阴影、反光、白边、照片边框、展示场景或界面。"
+    "镜头遮挡处用相邻印花纹理补齐。顶部40%和左上摄像头对应区只放背景。"
+    "背景色彩、质感和主题与主体协调，连续铺满四边，不留大片空白。"
+    f"参考构图画布 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px（1:2）。"
+    "主体完整位于紫色打印区与黄色安全框，宽≤60%、高≤31%、横向20%–80%、纵向40%–90%。"
+    "同一主体只保留最大一个，删除重复小副本；用户明确要求多个主体时遵从。"
+    "保留印花原有主体、配色、装饰及可辨文字标志，除非用户明确要求修改。"
+    "结尾优先级：忽略参考照中的手机硬件，最终只生成无壳、无镜头的平面印花。"
 )
 
 SCENE_NAMES = [
@@ -172,8 +174,8 @@ def build_image_prompt(
         custom_prompt = prompt.strip()
         if reference:
             instructions = (
-                f"绘画方式：{style}。配色：{AUTO_PALETTE_GUIDANCE}",
                 REFERENCE_IMAGE_GUIDANCE,
+                f"绘画方式：{style}。配色：{AUTO_PALETTE_GUIDANCE}",
             )
         else:
             instructions = (
@@ -181,6 +183,9 @@ def build_image_prompt(
                 f"绘画方式：{style}。构图：{placement}。{AUTO_PALETTE_GUIDANCE}",
                 DIRECT_COMPOSITION_GUIDANCE,
             )
+        for instruction in instructions:
+            if "?" in instruction or chr(0xFFFD) in instruction:
+                raise ValueError("系统生图提示词编码损坏，请先修复工作台提示词配置。")
         enriched = "\n".join((custom_prompt, *instructions) if custom_prompt or not reference else instructions)
         if model.strip().lower() == PROVIDER_OPTIONS["tokenhub_seedream"]["model"] and len(enriched) > SEEDREAM_PROMPT_MAX_CHARS:
             available = SEEDREAM_PROMPT_MAX_CHARS - len("\n".join(("", *instructions)))
@@ -200,7 +205,10 @@ def build_image_prompt(
     ]
     if model:
         parts.append(f"当前模型：{model}")
-    return "\n".join(parts)
+    result = "\n".join(parts)
+    if any("?" in instruction or chr(0xFFFD) in instruction for instruction in parts[1:]):
+        raise ValueError("系统生图提示词编码损坏，请先修复工作台提示词配置。")
+    return result
 
 
 def fit_without_cropping(source: Image.Image, size: tuple[int, int]) -> Image.Image:
