@@ -865,6 +865,9 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(self.request("GET", artwork_url).json()["print_preview_version"], first_version)
         export = self.request("POST", f"{artwork_url}/export", json={"product_id": "CASE 001"})
         self.assertEqual(export.status_code, 200, export.text)
+        first_record = export.json()["export"]
+        self.assertEqual(first_record["product_id"], "CASE_001")
+        self.assertTrue(first_record["download_available"])
         archive_response = self.request("GET", export.json()["download_url"])
         with zipfile.ZipFile(io.BytesIO(archive_response.content)) as archive:
             names = archive.namelist()
@@ -885,6 +888,70 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                     archive.read(f"CASE_001/CASE_001_scene_{index:02d}.jpg") == expected_jpg.getvalue(),
                     f"Scene {index} export diverged from the preview",
                 )
+        second_export = self.request("POST", f"{artwork_url}/export", json={"product_id": "CASE-002"})
+        self.assertEqual(second_export.status_code, 200, second_export.text)
+        self.assertNotEqual(first_record["filename"], second_export.json()["export"]["filename"])
+        self.assertEqual(self.request("GET", "/api/artworks").json(), [])
+        records = self.request("GET", "/api/exports").json()["exports"]
+        self.assertEqual({item["product_id"] for item in records}, {"CASE_001", "CASE-002"})
+        self.assertEqual(len(records), 2)
+
+    def test_existing_delivery_manifests_are_imported_and_hide_work(self):
+        self.save_artwork_fixture("historical-export")
+        export_root = web_server.EXPORT_DIR
+        export_root.mkdir(parents=True, exist_ok=True)
+        archive_path = export_root / "historic-case.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("OLD_CASE/delivery_manifest.json", json.dumps({
+                "artwork_id": "historical-export",
+                "product_id": "OLD_CASE",
+                "model": "previous-model",
+                "created_at": "2025-01-02T03:04:05",
+            }))
+        self.assertEqual(self.request("GET", "/api/artworks").json(), [])
+        exports = self.request("GET", "/api/exports").json()["exports"]
+        self.assertEqual(len(exports), 1)
+        self.assertEqual(exports[0]["filename"], "historic-case.zip")
+        self.assertEqual(exports[0]["product_id"], "OLD_CASE")
+        self.assertTrue(exports[0]["artwork_available"])
+        self.assertEqual(self.request("GET", exports[0]["download_url"]).status_code, 200)
+
+    def test_export_registration_failure_removes_zip_and_keeps_work_listed(self):
+        self.save_artwork_fixture("registration-failure")
+        with patch.object(web_server, "_record_export", side_effect=OSError("index unavailable")):
+            response = self.request(
+                "POST", "/api/artworks/registration-failure/export", json={"product_id": "WILL-FAIL"},
+            )
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(list(web_server.EXPORT_DIR.glob("*.zip")), [])
+        self.assertEqual([item["artwork_id"] for item in self.request("GET", "/api/artworks").json()], ["registration-failure"])
+        self.assertEqual(self.request("GET", "/api/exports").json()["exports"], [])
+
+    def test_export_history_is_scoped_to_active_member(self):
+        accounts = ("member-one", "member-two")
+        for member_id, artwork_id, product_id in (
+            (accounts[0], "same-id", "ONE"),
+            (accounts[1], "same-id", "TWO"),
+        ):
+            root = web_server.EXPORT_DIR / "members" / member_id
+            root.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(root / f"{product_id.lower()}.zip", "w") as archive:
+                archive.writestr("case/delivery_manifest.json", json.dumps({
+                    "artwork_id": artwork_id,
+                    "product_id": product_id,
+                }))
+        previous = web_server.ACCOUNT.set({"id": accounts[0], "role": "member", "billing": "own"})
+        try:
+            one_exports = web_server.list_exports()["exports"]
+            self.assertEqual([item["product_id"] for item in one_exports], ["ONE"])
+        finally:
+            web_server.ACCOUNT.reset(previous)
+        previous = web_server.ACCOUNT.set({"id": accounts[1], "role": "member", "billing": "own"})
+        try:
+            two_exports = web_server.list_exports()["exports"]
+            self.assertEqual([item["product_id"] for item in two_exports], ["TWO"])
+        finally:
+            web_server.ACCOUNT.reset(previous)
 
     def test_cold_metadata_and_single_scene_preview_recovery(self):
         artwork_id = "partial-scenes"

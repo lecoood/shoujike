@@ -983,8 +983,15 @@ input[type=range]{width:100%;
 .review-export-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 .review-export-actions button{min-height:32px}
 
+.export-card .art-thumb{background:#e9efeb}
+.export-card .art-body>p{overflow-wrap:anywhere}
+.export-card .art-meta span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.export-card .art-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+.export-card .muted{margin:7px 0 0;color:#89968f;font-size:9px}
+
 @media(max-width:700px){.artwork-review-dialog{padding:16px}.review-layout{grid-template-columns:1fr;gap:15px}.review-print-stage{height:min(44vh,480px);min-height:220px}.review-footer{bottom:0;margin:0 -16px -16px;padding:10px 16px}.review-footer>span{max-width:48%}}
 @media(max-width:420px){.review-scene-grid{gap:5px}.review-scene-card>span{padding:4px;font-size:7px}.review-section-heading h3{font-size:10px}.review-overlay-toggle{font-size:7px}.review-footer .button-primary{padding:0 10px;font-size:9px}}
+@media(max-width:560px){.export-card .art-actions{grid-template-columns:1fr}}
 
 
 @media(max-width:1250px){.screen{padding-left:22px;

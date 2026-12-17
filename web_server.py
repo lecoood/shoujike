@@ -131,6 +131,7 @@ ACCOUNT = ContextVar("workbench_account", default=None)
 SESSION_COOKIE = "imprint_session"
 TEMPORARY_HTTP_ORIGIN = "http://81.70.213.82:8088"
 SETTINGS_LOCK = threading.RLock()
+EXPORT_INDEX_LOCK = threading.RLock()
 
 
 def public_origin():
@@ -239,6 +240,167 @@ def _scoped(root: Path) -> Path:
     member = _member()
     return root / "members" / member["id"] if member else root
 
+
+def _export_index_path() -> Path:
+    return _scoped(USER_DIR) / "export_index.json"
+
+
+def _valid_export_filename(value: Any) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9._-]{1,180}\.zip", value))
+
+
+def _valid_export_record(record: Any) -> bool:
+    return (
+        isinstance(record, dict)
+        and _valid_export_filename(record.get("filename"))
+        and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,100}", str(record.get("artwork_id", ""))))
+        and bool(str(record.get("product_id", "")))
+    )
+
+
+def _archive_manifest(path: Path) -> dict[str, Any] | None:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            manifest_info = next(
+                (item for item in archive.infolist() if item.filename.rsplit("/", 1)[-1] == "delivery_manifest.json"),
+                None,
+            )
+            if manifest_info is None or manifest_info.file_size > 1_000_000:
+                return None
+            manifest = json.loads(archive.read(manifest_info).decode("utf-8"))
+    except (OSError, zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError, RuntimeError, EOFError, NotImplementedError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    artwork_id = str(manifest.get("artwork_id", ""))
+    product_id = str(manifest.get("product_id", ""))
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", artwork_id) or not product_id:
+        return None
+    return manifest
+
+
+def _export_record_from_manifest(filename: str, manifest: dict[str, Any]) -> dict[str, Any]:
+    artwork_id = str(manifest["artwork_id"])
+    product_id = safe_name(str(manifest.get("product_id", "")))
+    try:
+        artwork_folder = _artwork_folder(artwork_id)
+        artwork_data = load_json(artwork_folder / "artwork.json", {})
+        if not isinstance(artwork_data, dict):
+            artwork_data = {}
+    except HTTPException:
+        artwork_data = {}
+    export_id = str(manifest.get("export_id", ""))
+    if not re.fullmatch(r"[a-f0-9]{32}", export_id):
+        export_id = hashlib.sha256(f"{filename}:{artwork_id}".encode("utf-8")).hexdigest()[:32]
+    return {
+        "export_id": export_id,
+        "artwork_id": artwork_id,
+        "artwork_title": str(manifest.get("artwork_title") or artwork_data.get("title") or product_id),
+        "model": str(manifest.get("model") or artwork_data.get("model") or ""),
+        "product_id": product_id,
+        "filename": filename,
+        "exported_at": str(manifest.get("created_at", "")),
+    }
+
+
+def _scan_export_archives() -> list[dict[str, Any]]:
+    export_root = _scoped(EXPORT_DIR)
+    if not export_root.is_dir():
+        return []
+    resolved_root = export_root.resolve()
+    records = []
+    for path in sorted(export_root.glob("*.zip")):
+        try:
+            if path.is_symlink() or path.resolve().parent != resolved_root:
+                continue
+        except OSError:
+            continue
+        manifest = _archive_manifest(path)
+        if manifest is not None:
+            record = _export_record_from_manifest(path.name, manifest)
+            if _valid_export_record(record):
+                records.append(record)
+    return records
+
+
+def _load_export_records_locked() -> list[dict[str, Any]]:
+    index_path = _export_index_path()
+    index = load_json(index_path, {})
+    if not isinstance(index, dict) or index.get("version") != 1 or index.get("history_scanned") is not True:
+        index = {"version": 1, "history_scanned": True, "records": _scan_export_archives()}
+        save_json(index_path, index)
+    records = index.get("records", [])
+    if not isinstance(records, list):
+        return []
+    return [record for record in records if _valid_export_record(record)]
+
+
+def _load_export_records() -> list[dict[str, Any]]:
+    with EXPORT_INDEX_LOCK:
+        return list(_load_export_records_locked())
+
+
+def _exported_artwork_ids() -> set[str]:
+    return {str(record["artwork_id"]) for record in _load_export_records()}
+
+
+def _record_export(artwork: Artwork, zip_path: Path, product_id: str) -> dict[str, Any]:
+    filename = zip_path.name
+    if not _valid_export_filename(filename) or not zip_path.is_file():
+        raise OSError("The export ZIP is missing or invalid.")
+    export_id = filename.split("--", 1)[0]
+    record = {
+        "export_id": export_id if re.fullmatch(r"[a-f0-9]{32}", export_id) else uuid.uuid4().hex,
+        "artwork_id": artwork.artwork_id,
+        "artwork_title": artwork.title,
+        "model": artwork.model,
+        "product_id": product_id,
+        "filename": filename,
+        "exported_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    with EXPORT_INDEX_LOCK:
+        index_path = _export_index_path()
+        index = load_json(index_path, {})
+        if not isinstance(index, dict) or index.get("version") != 1 or index.get("history_scanned") is not True:
+            index = {"version": 1, "history_scanned": True, "records": _scan_export_archives()}
+        records = index.get("records", [])
+        if not isinstance(records, list):
+            records = []
+        records = [item for item in records if _valid_export_record(item) and item.get("filename") != filename]
+        records.append(record)
+        index["records"] = records
+        save_json(index_path, index)
+    return record
+
+
+def _public_export_record(record: dict[str, Any]) -> dict[str, Any]:
+    value = dict(record)
+    filename = str(value["filename"])
+    value["download_url"] = f"/api/exports/{filename}"
+    export_root = _scoped(EXPORT_DIR).resolve()
+    original_archive_path = export_root / filename
+    archive_path = original_archive_path.resolve()
+    value["download_available"] = (
+        not original_archive_path.is_symlink()
+        and archive_path.parent == export_root
+        and archive_path.is_file()
+    )
+    artwork_id = str(value.get("artwork_id", ""))
+    try:
+        artwork_folder = _artwork_folder(artwork_id).resolve()
+        artwork_data = load_json(artwork_folder / "artwork.json", {})
+        image_value = artwork_data.get("image_path", "") if isinstance(artwork_data, dict) else ""
+        image_path = Path(image_value) if image_value else Path()
+        if image_value and not image_path.is_absolute():
+            image_path = (APP_ROOT / image_path).resolve()
+        value["artwork_available"] = bool(
+            image_value and image_path.resolve().parent == artwork_folder and image_path.is_file()
+        )
+        value["thumbnail_url"] = f"/api/artworks/{artwork_id}/thumbnail.webp" if value["artwork_available"] else ""
+    except (HTTPException, OSError, RuntimeError, TypeError, ValueError):
+        value["thumbnail_url"] = ""
+        value["artwork_available"] = False
+    return value
 
 def _key_scope(profile_id: str):
     member = _member()
@@ -2138,13 +2300,25 @@ def save_draft(body: dict[str, Any]):
 @app.get("/api/artworks")
 def list_artworks():
     results = []
+    exported_ids = _exported_artwork_ids()
     for artwork in _all_artworks():
+        if artwork.artwork_id in exported_ids:
+            continue
         try:
             results.append(_public_artwork(artwork))
         except FileNotFoundError:
             # A concurrent deletion can remove a project after the directory listing.
             continue
     return results
+
+
+@app.get("/api/exports")
+def list_exports():
+    with EXPORT_INDEX_LOCK:
+        records = _load_export_records_locked()
+    public_records = [_public_export_record(record) for record in records]
+    public_records.sort(key=lambda record: str(record.get("exported_at", "")), reverse=True)
+    return {"exports": public_records}
 
 
 @app.get("/api/artworks/{artwork_id}")
@@ -2565,54 +2739,69 @@ def _create_delivery(artwork: Artwork, product_id_value: str) -> Path:
             raise ValueError(f"当前图案变换后未通过黄色安全区复检，禁止导出。检查结果：{details}")
     product_id = safe_name(product_id_value)
     export_root = _scoped(EXPORT_DIR)
-    export_folder = export_root / (uuid.uuid4().hex if ACCOUNT.get() else product_id)
-    export_folder.mkdir(parents=True, exist_ok=True)
-    _ensure_artwork_previews_unlocked(artwork)
-    preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
-    production_path = export_folder / f"{product_id}_print.tif"
-    production.save(production_path, format="TIFF", dpi=(PRINT_DPI, PRINT_DPI), compression="tiff_lzw")
-    production.save(export_folder / f"{product_id}_print_check.png", format="PNG")
-    scene_entries = []
-    calibrations = load_calibrations()
-    for index in range(1, 9):
-        image_path = preview_dir / f"scene_{index:02d}.png"
-        with Image.open(image_path) as scene_image:
-            scene_image.convert("RGB").save(export_folder / f"{product_id}_scene_{index:02d}.jpg", format="JPEG", quality=95)
-        scene_entries.append({"index": index, "name": SCENE_NAMES[index - 1], "calibration": calibrations[index - 1]})
-    settings = _settings()
-    profile_data = next((item for item in settings.get("profiles", []) if item["profile_id"] == artwork.profile_id), {})
-    repair_model_data = settings.get("repair_profile", {}) if artwork.source_type == "customer_upload" else {}
-    if _job_billing() == "shared":
-        profile_data = {key: value for key, value in profile_data.items() if key in {"profile_id", "name", "model", "provider_type"}}
-        repair_model_data = {key: value for key, value in (repair_model_data or {}).items() if key in {"profile_id", "name", "model"}}
-    manifest = {
-        "product_id": product_id,
-        "artwork_id": artwork.artwork_id,
-        "prompt": artwork.prompt,
-        "model": artwork.model,
-        "profile_id": artwork.profile_id,
-        "model_config": profile_data,
-        "source_type": artwork.source_type,
-        "validation_status": artwork.validation_status,
-        "render_mode": artwork.render_mode,
-        "composition_check": artwork.composition_check,
-        "customer_intake_id": artwork.customer_intake_id,
-        "repair_cost_rmb": artwork.repair_cost_rmb,
-        "repair_model_config": repair_model_data,
-        "template": artwork.template,
-        "production_canvas": {"width_px": PRINT_WIDTH, "height_px": PRINT_HEIGHT, "dpi": PRINT_DPI},
-        "scene_source": ASSET_PSD.name,
-        "scenes": scene_entries,
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    save_json(export_folder / "delivery_manifest.json", manifest)
-    zip_path = export_root / (f"{export_folder.name}--{product_id[:120]}.zip" if ACCOUNT.get() else f"{product_id}.zip")
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(export_folder.iterdir()):
-            if path.is_file():
-                archive.write(path, arcname=f"{product_id}/{path.name}")
-    return zip_path
-
+    export_root.mkdir(parents=True, exist_ok=True)
+    export_id = uuid.uuid4().hex
+    export_folder = export_root / export_id
+    export_folder.mkdir()
+    zip_path = export_root / f"{export_id}--{product_id[:120]}.zip"
+    temporary_zip = export_root / f".{export_id}.zip.tmp"
+    try:
+        _ensure_artwork_previews_unlocked(artwork)
+        preview_dir = _scene_preview_dir(artwork.artwork_id, artwork.render_mode)
+        production_path = export_folder / f"{product_id}_print.tif"
+        production.save(production_path, format="TIFF", dpi=(PRINT_DPI, PRINT_DPI), compression="tiff_lzw")
+        production.save(export_folder / f"{product_id}_print_check.png", format="PNG")
+        scene_entries = []
+        calibrations = load_calibrations()
+        for index in range(1, 9):
+            image_path = preview_dir / f"scene_{index:02d}.png"
+            with Image.open(image_path) as scene_image:
+                scene_image.convert("RGB").save(
+                    export_folder / f"{product_id}_scene_{index:02d}.jpg", format="JPEG", quality=95,
+                )
+            scene_entries.append({"index": index, "name": SCENE_NAMES[index - 1], "calibration": calibrations[index - 1]})
+        settings = _settings()
+        profile_data = next((item for item in settings.get("profiles", []) if item["profile_id"] == artwork.profile_id), {})
+        repair_model_data = settings.get("repair_profile", {}) if artwork.source_type == "customer_upload" else {}
+        if _job_billing() == "shared":
+            profile_data = {key: value for key, value in profile_data.items() if key in {"profile_id", "name", "model", "provider_type"}}
+            repair_model_data = {key: value for key, value in (repair_model_data or {}).items() if key in {"profile_id", "name", "model"}}
+        manifest = {
+            "export_id": export_id,
+            "artwork_title": artwork.title,
+            "product_id": product_id,
+            "artwork_id": artwork.artwork_id,
+            "prompt": artwork.prompt,
+            "model": artwork.model,
+            "profile_id": artwork.profile_id,
+            "model_config": profile_data,
+            "source_type": artwork.source_type,
+            "validation_status": artwork.validation_status,
+            "render_mode": artwork.render_mode,
+            "composition_check": artwork.composition_check,
+            "customer_intake_id": artwork.customer_intake_id,
+            "repair_cost_rmb": artwork.repair_cost_rmb,
+            "repair_model_config": repair_model_data,
+            "template": artwork.template,
+            "production_canvas": {"width_px": PRINT_WIDTH, "height_px": PRINT_HEIGHT, "dpi": PRINT_DPI},
+            "scene_source": ASSET_PSD.name,
+            "scenes": scene_entries,
+            "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        save_json(export_folder / "delivery_manifest.json", manifest)
+        with zipfile.ZipFile(temporary_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(export_folder.iterdir()):
+                if path.is_file():
+                    archive.write(path, arcname=f"{product_id}/{path.name}")
+        with zipfile.ZipFile(temporary_zip) as archive:
+            if archive.testzip() is not None:
+                raise OSError("The export ZIP failed its integrity check.")
+        temporary_zip.replace(zip_path)
+        return zip_path
+    except Exception:
+        temporary_zip.unlink(missing_ok=True)
+        shutil.rmtree(export_folder, ignore_errors=True)
+        raise
 
 @app.post("/api/artworks/{artwork_id}/export")
 async def export_artwork(artwork_id: str, body: dict[str, Any]):
@@ -2620,6 +2809,7 @@ async def export_artwork(artwork_id: str, body: dict[str, Any]):
 
 
 def _export_artwork(artwork_id: str, body: dict[str, Any]):
+    zip_path = None
     with _print_preview_lock(artwork_id):
         artwork = _load_artwork(artwork_id)
         product_id = str(body.get("product_id", "")).strip()
@@ -2627,24 +2817,36 @@ def _export_artwork(artwork_id: str, body: dict[str, Any]):
             raise HTTPException(status_code=400, detail="请填写不超过 120 个文件名字符的商品 ID。")
         try:
             zip_path = _create_delivery(artwork, product_id)
+            record = _record_export(artwork, zip_path, safe_name(product_id))
         except Exception as exc:
+            if zip_path is not None:
+                with suppress(OSError):
+                    zip_path.unlink(missing_ok=True)
+                export_id = zip_path.name.split("--", 1)[0]
+                if re.fullmatch(r"[a-f0-9]{32}", export_id):
+                    export_folder = _scoped(EXPORT_DIR) / export_id
+                    shutil.rmtree(export_folder, ignore_errors=True)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"product_id": safe_name(product_id), "download_url": f"/api/exports/{zip_path.name}"}
-
+    public_record = _public_export_record(record)
+    return {
+        "product_id": safe_name(product_id),
+        "download_url": public_record["download_url"],
+        "export": public_record,
+    }
 
 @app.get("/api/exports/{filename}")
 def download_export(filename: str):
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,180}\.zip", filename):
+    if not _valid_export_filename(filename):
         raise HTTPException(status_code=400, detail="导出文件名无效。")
     root = _scoped(EXPORT_DIR).resolve()
     path = (root / filename).resolve()
     if path.parent != root or not path.is_file():
         raise HTTPException(status_code=404, detail="导出文件不存在。")
     download_name = filename
-    if ACCOUNT.get() and re.match(r"^[a-f0-9]{32}--", filename):
-        download_name = filename[34:]
+    unique_name = re.fullmatch(r"[a-f0-9]{32}--(.+\.zip)", filename)
+    if unique_name:
+        download_name = unique_name.group(1)
     return FileResponse(path, media_type="application/zip", filename=download_name)
-
 
 @app.get("/favicon.ico")
 def favicon():

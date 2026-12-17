@@ -4,6 +4,7 @@ const state = {
   providers: [],
   template: null,
   artworks: [],
+  exports: [],
   generationJobs: [],
   activeProfile: "",
   selectedArtwork: null,
@@ -40,6 +41,36 @@ const manualPrintAreaGuidance = "打开「显示打印区与参考线」，对�
 const templateOverlayUrl = "/api/template/overlay.png?v=20261216.7";
 const transformFields = ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"];
 const providerCapacityMessage = "服务商并发名额暂满，系统会自动等待并重试。";
+let scrollAnchorSnapshot = null;
+
+function captureWorkScrollAnchor() {
+  const cards = [...document.querySelectorAll(".artwork-card, .export-card")];
+  const visibleCards = cards.map((item) => ({ item, rect: item.getBoundingClientRect() }))
+    .filter(({ rect }) => rect.bottom >= 0)
+    .sort((left, right) => Math.abs(left.rect.top) - Math.abs(right.rect.top));
+  scrollAnchorSnapshot = {
+    candidates: visibleCards.map(({ item, rect }) => ({ id: item.dataset.scrollAnchor || "", top: rect.top })),
+    scrollY: window.scrollY,
+  };
+}
+
+function restoreWorkScrollAnchor() {
+  const saved = scrollAnchorSnapshot;
+  if (!saved) return;
+  scrollAnchorSnapshot = null;
+  requestAnimationFrame(() => {
+    const candidate = saved.candidates.find(({ id }) => id && document.querySelector(`[data-scroll-anchor="${CSS.escape(id)}"]`));
+    const card = candidate && document.querySelector(`[data-scroll-anchor="${CSS.escape(candidate.id)}"]`);
+    if (card) window.scrollBy(0, card.getBoundingClientRect().top - candidate.top);
+    else window.scrollTo(0, saved.scrollY);
+  });
+}
+
+function rememberExport(record) {
+  if (!record) return;
+  state.exports = [record, ...state.exports.filter((item) => item.export_id !== record.export_id)];
+  $("export-count").textContent = String(state.exports.length);
+}
 
 async function api(path, options = {}) {
   const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
@@ -91,12 +122,14 @@ function setScreen(name) {
   state.selectedScreen = name;
   document.querySelectorAll(".screen").forEach((screen) => screen.classList.toggle("active", screen.id === `screen-${name}`));
   document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.screen === name));
-  const labels = { design: "设计工作台", artworks: "作品列表", models: "模型配置", accounts: "账号管理", delivery: "交付导出", "export-settings": "导出设置" };
+  const labels = { design: "设计工作台", artworks: "作品列表", exports: "导出列表", models: "模型配置", accounts: "账号管理", delivery: "交付导出", "export-settings": "导出设置" };
   $("page-crumb").textContent = labels[name] || "设计工作台";
   if (name === "artworks") renderArtworks();
+  if (name === "exports") renderExports();
   if (name === "delivery") fillDeliverySelect();
   if (name === "accounts") loadMembers();
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  if (name !== state.previousScreen) window.scrollTo({ top: 0, behavior: "smooth" });
+  state.previousScreen = name;
 }
 
 async function effectivePrompt() {
@@ -830,6 +863,7 @@ function openScene(index) {
   const name = state.template?.scenes?.[index - 1]?.name || `场景 ${index}`;
   $("scene-caption").textContent = `${String(index).padStart(2, "0")} · ${name}${state.selectedArtwork ? " · 成品预览" : " · 原始场景"}`;
   $("rerender-scene").classList.toggle("hidden", !state.selectedArtwork || retrievalOnly());
+  captureWorkScrollAnchor();
   $("scene-dialog").showModal();
 }
 
@@ -845,6 +879,7 @@ function openPrintArtwork() {
   $("scene-caption").textContent = blocked ? "模型返回的原图" :
     `印刷画布预览 · ${state.template?.width_px ?? 1618} × ${state.template?.height_px ?? 3289} px · ${state.template?.dpi ?? 500} DPI`;
   $("rerender-scene").classList.add("hidden");
+  captureWorkScrollAnchor();
   $("scene-dialog").showModal();
 }
 
@@ -906,7 +941,8 @@ async function selectArtwork(artworkId, { restorePrompt = true } = {}) {
     if (request !== state.selectionRequest || state.deletingArtworkIds.has(artworkId) || state.deletedArtworkIds.has(artworkId)) return false;
     if (state.selectedArtwork?.artwork_id !== artworkId && $("scene-dialog").open) $("scene-dialog").close();
     state.selectedArtwork = artwork;
-    if (!state.artworks.some((item) => item.artwork_id === artworkId)) {
+    if (!state.artworks.some((item) => item.artwork_id === artworkId) &&
+        !state.exports.some((record) => record.artwork_id === artworkId)) {
       state.artworks.unshift(artwork);
       updateArtworkStats();
       fillDeliverySelect();
@@ -1546,12 +1582,74 @@ async function createGeneration() {
 }
 
 async function loadArtworks() {
+  if (state.selectedScreen === "artworks") captureWorkScrollAnchor();
   const artworks = await api("/api/artworks");
   state.artworks = artworks.filter((artwork) => !state.deletedArtworkIds.has(artwork.artwork_id));
   updateArtworkStats();
-  if (state.selectedScreen === "artworks") renderArtworks();
+  if (state.selectedScreen === "artworks") {
+    renderArtworks();
+    restoreWorkScrollAnchor();
+  }
   renderGenerationJobs();
   fillDeliverySelect();
+}
+
+function startZipDownload(url) {
+  if (!url) return;
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "";
+  link.style.display = "none";
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+async function loadExports() {
+  if (state.selectedScreen === "exports") captureWorkScrollAnchor();
+  try {
+    const payload = await api("/api/exports");
+    state.exports = Array.isArray(payload?.exports) ? payload.exports : [];
+    $("export-count").textContent = String(state.exports.length);
+    if (state.selectedScreen === "exports") {
+      renderExports();
+      restoreWorkScrollAnchor();
+    }
+  } catch (error) {
+    showToast(`导出列表加载失败。${error.message}`);
+  }
+}
+
+function renderExports() {
+  const grid = $("export-grid");
+  const exports = state.exports;
+  grid.innerHTML = exports.map((record, index) => {
+    const anchor = record.export_id || `${record.artwork_id}-${index}`;
+    const exportedAt = record.exported_at ? new Date(record.exported_at).toLocaleString("zh-CN") : "时间未知";
+    return `
+      <article class="artwork-card export-card" data-scroll-anchor="${escapeHtml(anchor)}">
+        <img class="art-thumb" src="${escapeHtml(record.thumbnail_url || "")}" alt="${escapeHtml(record.artwork_title || "导出作品")}" loading="lazy" decoding="async">
+        <div class="art-body"><h3>${escapeHtml(record.artwork_title || "未命名作品")}</h3>
+          <p>商品 ID：${escapeHtml(record.product_id || "—")}</p>
+          <div class="art-meta"><span>${escapeHtml(exportedAt)}</span><span>${escapeHtml(record.filename || "ZIP")}</span></div>
+          <div class="art-actions">
+            ${record.artwork_available ? `<button class="button-primary" data-review-export-artwork="${escapeHtml(record.artwork_id)}">预览并再次导出</button>` : ""}
+            ${record.download_available && record.download_url ? `<button class="button-secondary" data-redownload="${escapeHtml(anchor)}">重新下载 ZIP</button>` : ""}
+          </div>
+          ${!record.download_available ? '<p class="muted">ZIP 文件当前不可用</p>' : ""}
+          ${!record.artwork_available ? '<p class="muted">原作品当前不可用</p>' : ""}
+        </div>
+      </article>`;
+  }).join("");
+  $("export-empty").classList.toggle("hidden", exports.length > 0);
+  grid.classList.toggle("hidden", exports.length === 0);
+  grid.querySelectorAll("[data-redownload]").forEach((button) => button.addEventListener("click", () => {
+    const record = state.exports.find((item, index) => (item.export_id || `${item.artwork_id}-${index}`) === button.dataset.redownload);
+    if (record?.download_url) startZipDownload(record.download_url);
+  }));
+  grid.querySelectorAll("[data-review-export-artwork]").forEach((button) => button.addEventListener("click", () => {
+    openArtworkReview(button.dataset.reviewExportArtwork);
+  }));
 }
 
 async function deleteArtwork(artworkId) {
@@ -1693,6 +1791,7 @@ function renderArtworkReview(artwork, requestId) {
 }
 
 async function openArtworkReview(artworkId) {
+  captureWorkScrollAnchor();
   const requestId = ++state.artworkReviewRequest;
   state.artworkReview = {
     requestId,
@@ -1738,6 +1837,7 @@ function openArtworkReviewScene(index) {
   $("scene-large-overlay").classList.add("hidden");
   $("scene-caption").textContent = `${String(index).padStart(2, "0")} · ${name} · 商品场景预览`;
   $("rerender-scene").classList.add("hidden");
+  captureWorkScrollAnchor();
   $("scene-dialog").showModal();
 }
 
@@ -1752,6 +1852,7 @@ function openArtworkReviewPrint() {
   if (showOverlay) overlay.src = templateOverlayUrl;
   $("scene-caption").textContent = `生产画布 · ${state.template?.width_px ?? 1618} × ${state.template?.height_px ?? 3289} px · ${state.template?.dpi ?? 500} DPI`;
   $("rerender-scene").classList.add("hidden");
+  captureWorkScrollAnchor();
   $("scene-dialog").showModal();
 }
 
@@ -1825,6 +1926,7 @@ function openArtworkQuickExport() {
   $("review-export-message").textContent = "";
   $("review-export-submit").disabled = false;
   $("review-export-submit").textContent = "生成并下载";
+  captureWorkScrollAnchor();
   $("review-export-dialog").showModal();
   window.setTimeout(() => $("review-product-id").focus(), 0);
 }
@@ -1846,9 +1948,16 @@ async function submitArtworkQuickExport(event) {
       method: "POST",
       body: JSON.stringify({ product_id: productId }),
     });
+    if (result.export) {
+      rememberExport(result.export);
+      if (state.selectedScreen === "exports") renderExports();
+    } else {
+      await loadExports();
+    }
+    startZipDownload(result.download_url);
     $("review-export-dialog").close();
     $("artwork-review-dialog").close();
-    window.location.assign(result.download_url);
+    await loadArtworks();
   } catch (error) {
     $("review-export-message").textContent = error.message;
     $("review-export-message").className = "form-message error";
@@ -1861,11 +1970,12 @@ async function submitArtworkQuickExport(event) {
 }
 
 function renderArtworks() {
+  captureWorkScrollAnchor();
   const query = $("artwork-search").value.trim().toLowerCase();
   const visible = state.artworks.filter((artwork) => !query || artwork.title.toLowerCase().includes(query) || artwork.prompt.toLowerCase().includes(query));
   const grid = $("artwork-grid");
   grid.innerHTML = visible.map((artwork) => `
-    <article class="artwork-card">
+    <article class="artwork-card" data-scroll-anchor="${escapeHtml(artwork.artwork_id)}">
       <img class="art-thumb" src="${escapeHtml(artwork.thumbnail_url || artwork.image_url)}" alt="${escapeHtml(artwork.title)}" loading="lazy" decoding="async" data-open-artwork="${escapeHtml(artwork.artwork_id)}">
       <div class="art-body"><h3>${escapeHtml(artwork.title || "未命名作品")}</h3>
         <p>${escapeHtml(artwork.prompt)}</p>
@@ -1882,6 +1992,7 @@ function renderArtworks() {
   $("artwork-empty").classList.toggle("hidden", visible.length > 0);
   grid.classList.toggle("hidden", visible.length === 0);
   grid.querySelectorAll("[data-review-artwork]").forEach((element) => element.addEventListener("click", () => {
+    captureWorkScrollAnchor();
     openArtworkReview(element.dataset.reviewArtwork);
   }));
   grid.querySelectorAll("[data-open-artwork]").forEach((element) => element.addEventListener("click", async () => {
@@ -1936,7 +2047,13 @@ async function exportArtwork() {
   setMessage("delivery-message", "正在检查场景预览并打包文件…");
   try {
     const result = await api(`/api/artworks/${artworkId}/export`, { method: "POST", body: JSON.stringify({ product_id: productId }) });
-    window.location.assign(result.download_url);
+    if (result.export) {
+      rememberExport(result.export);
+    } else {
+      await loadExports();
+    }
+    startZipDownload(result.download_url);
+    await loadArtworks();
     setMessage("delivery-message", `交付包 ${result.product_id}.zip 已生成，浏览器开始下载。`, "success");
   } catch (error) {
     setMessage("delivery-message", error.message, "error");
@@ -1969,6 +2086,7 @@ async function initialize() {
     const optionalRequests = [
       ["参考图队列", initializeReferenceQueue()],
       ["作品列表", loadArtworks()],
+      ["导出列表", loadExports()],
       ["任务列表", api("/api/generations").then((jobs) => {
         for (const job of jobs) {
           if (!state.generationJobs.some((item) => item.job_id === job.job_id)) upsertGenerationJob(job);
@@ -2100,6 +2218,7 @@ $("artwork-review-dialog").addEventListener("close", () => {
   $("review-print-overlay").removeAttribute("src");
   $("review-scene-grid").replaceChildren();
   updateArtworkReviewStatus();
+  restoreWorkScrollAnchor();
 });
 $("review-print-retry").addEventListener("click", retryArtworkReviewPrint);
 $("review-show-template").addEventListener("change", updateArtworkReviewOverlay);
@@ -2110,6 +2229,7 @@ $("close-review-export").addEventListener("click", () => $("review-export-dialog
 $("review-export-dialog").addEventListener("click", (event) => {
   if (event.target === $("review-export-dialog")) $("review-export-dialog").close();
 });
+$("review-export-dialog").addEventListener("close", restoreWorkScrollAnchor);
 $("artwork-search").addEventListener("input", renderArtworks);
 $("delivery-artwork").addEventListener("change", () => {
   updateDeliveryAvailability();
@@ -2131,7 +2251,10 @@ $("rerender-scene").addEventListener("click", () => renderOneScene(state.openSce
 $("close-prompt").addEventListener("click", () => $("prompt-dialog").close());
 $("scene-dialog").addEventListener("click", (event) => { if (event.target === $("scene-dialog")) $("scene-dialog").close(); });
 $("scene-dialog").addEventListener("close", (event) => {
-  if (!event.currentTarget.open) $("scene-large").removeAttribute("src");
+  if (!event.currentTarget.open) {
+    $("scene-large").removeAttribute("src");
+    restoreWorkScrollAnchor();
+  }
 });
 $("reference-dialog").addEventListener("click", (event) => { if (event.target === $("reference-dialog")) $("reference-dialog").close(); });
 $("reference-dialog").addEventListener("close", () => $("reference-large").removeAttribute("src"));

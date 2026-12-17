@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261217.2">
+  <link rel="stylesheet" href="/static/style.css?v=20261217.3">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
   <script defer src="/static/reference_queue.js?v=20261216.9"></script>
-  <script defer src="/static/app.js?v=20261217.2"></script>
+  <script defer src="/static/app.js?v=20261217.3"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -34,6 +34,7 @@
       <nav class="main-nav" aria-label="主导航">
         <button class="nav-item active" data-screen="design"><span class="nav-icon">◈</span>设计工作台</button>
         <button class="nav-item" data-screen="artworks"><span class="nav-icon">▦</span>作品列表<span class="nav-count" id="artwork-count">0</span></button>
+        <button class="nav-item" data-screen="exports"><span class="nav-icon">⇩</span>导出列表<span class="nav-count" id="export-count">0</span></button>
         <button class="nav-item" data-screen="models"><span class="nav-icon">⚙</span>模型配置</button>
         <button class="nav-item hidden" data-screen="accounts" id="admin-nav"><span class="nav-icon">◎</span>账号管理</button>
         <button class="nav-item" data-screen="delivery"><span class="nav-icon">⇧</span>交付导出</button>
@@ -219,6 +220,12 @@
         <div class="list-toolbar"><div class="search-box"><span>⌕</span><input id="artwork-search" placeholder="搜索作品名称或提示词"></div><span class="muted" id="artwork-list-count">0 幅作品</span></div>
         <div class="artwork-grid" id="artwork-grid"></div>
         <div class="empty-state hidden" id="artwork-empty"><span>▧</span><strong>还没有保存的作品</strong><p>生成图案后，它们会出现在这里。</p><button class="button-primary" id="empty-create">创建第一幅图案</button></div>
+      </section>
+
+      <section class="screen" id="screen-exports">
+        <div class="page-heading"><div><div class="eyebrow">EXPORTED PACKAGES</div><h1>导出列表</h1><p>每个 ZIP 单独保留，可再次预览作品或重新下载。</p></div></div>
+        <div class="artwork-grid" id="export-grid"></div>
+        <div class="empty-state hidden" id="export-empty"><span>⇩</span><strong>还没有导出记录</strong><p>完成一次交付导出后，ZIP 会保存在这里。</p></div>
       </section>
 
       <section class="screen" id="screen-delivery">
