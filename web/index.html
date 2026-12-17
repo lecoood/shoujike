@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261216.7">
+  <link rel="stylesheet" href="/static/style.css?v=20261217.2">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
   <script defer src="/static/reference_queue.js?v=20261216.9"></script>
-  <script defer src="/static/app.js?v=20261217.1"></script>
+  <script defer src="/static/app.js?v=20261217.2"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -265,6 +265,36 @@
     </main>
   </div>
 
+  <dialog id="artwork-review-dialog" class="artwork-review-dialog" aria-labelledby="review-title">
+    <button class="dialog-close" id="close-artwork-review" aria-label="关闭">×</button>
+    <div class="review-heading"><div><div class="eyebrow">ARTWORK REVIEW</div><h2 id="review-title">作品预览</h2><p id="review-subtitle"></p></div></div>
+    <div class="review-layout">
+      <section class="review-print-section">
+        <div class="review-section-heading"><h3>生产画布</h3><label class="review-overlay-toggle"><input type="checkbox" id="review-show-template"><span>显示打印区域参考线</span></label></div>
+        <div class="review-print-stage" id="review-print-stage">
+          <div class="review-print-image-stack"><img id="review-print-art" alt="生产画布预览"><img id="review-print-overlay" class="hidden" alt="打印区域与安全区参考线"></div>
+          <div class="review-image-status" id="review-print-status"><span id="review-print-status-text">正在加载生产画布</span><button class="button-secondary small-button hidden" id="review-print-retry" type="button">重试</button></div>
+        </div>
+        <p class="review-spec">1618 × 3289 px · 500 DPI · 商品样品图为 8 张 JPG</p>
+      </section>
+      <section class="review-scenes-section">
+        <div class="review-section-heading"><h3>8 张商品场景</h3><span>点击单张可放大</span></div>
+        <div class="review-scene-grid" id="review-scene-grid"></div>
+      </section>
+    </div>
+    <p class="review-status" id="review-status" role="status"></p>
+    <div class="review-footer"><span>请检查主体完整性、打印边界及 8 张场景效果</span><button class="button-primary" id="review-export-confirm" disabled>检查通过，导出</button></div>
+  </dialog>
+  <dialog id="review-export-dialog" class="prompt-dialog review-export-dialog" aria-labelledby="review-export-title">
+    <button class="dialog-close" id="close-review-export" aria-label="关闭">×</button>
+    <h2 id="review-export-title">导出生产文件与商品图</h2>
+    <p class="review-export-description">填写商品 ID，用于生产文件和 8 张商品图的统一命名。</p>
+    <form id="review-export-form">
+      <div class="field"><label for="review-product-id">商品 ID</label><input id="review-product-id" maxlength="120" required placeholder="例如 CASE-001"></div>
+      <p class="form-message" id="review-export-message" role="status"></p>
+      <div class="review-export-actions"><button class="button-secondary" id="cancel-review-export" type="button">返回预览</button><button class="button-primary" id="review-export-submit" type="submit">生成并下载</button></div>
+    </form>
+  </dialog>
   <dialog id="scene-dialog" class="scene-dialog"><button class="dialog-close" id="close-scene" aria-label="关闭">×</button><div class="scene-dialog-image"><img id="scene-large" alt="放大场景预览"><img id="scene-large-overlay" class="hidden" alt="厂家参考线"></div><div class="scene-dialog-footer"><div class="dialog-caption" id="scene-caption"></div><button class="button-secondary small-button" id="rerender-scene">重新渲染此场景</button></div></dialog>
   <dialog id="reference-dialog" class="scene-dialog" aria-labelledby="reference-caption"><button class="dialog-close" id="close-reference" aria-label="关闭">×</button><img id="reference-large" alt="放大的参考图"><div class="dialog-caption" id="reference-caption"></div></dialog>
   <dialog id="prompt-dialog" class="prompt-dialog"><button class="dialog-close" id="close-prompt" aria-label="关闭">×</button><h2>本次生成提示词</h2><pre id="prompt-full"></pre></dialog>
