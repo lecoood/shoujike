@@ -30,15 +30,18 @@ class PrintWorkflowTests(unittest.TestCase):
             reference=True,
         )
         for requirement in (
-            "参考画布 1132 × 2264 px，比例 1:2",
-            "根据参考图重绘完整平面印花",
-            "默认每个角色或物件只出现一次",
-            "只保留最大主版本，删除小副本并以协调背景补齐",
-            "主体及必留元素作为一组，完整落入黄色安全区",
-            "顶部 40% 和左上角镜头开孔区域只放连续背景与非关键装饰",
-            "背景与主体协调并铺满四边",
-            "实拍壳图只还原壳面印花，去掉手机、镜头、手和展示背景",
-            "不要复制截图边框、关闭按钮或界面图标",
+            "只提取并重绘参考图上的壳面印花，参考照片仅作印花内容来源，严禁复现整张照片或商品样机",
+            "最终只输出一张 1:2 竖向矩形平面印花",
+            "背景从中心连续铺满到四边和四角，无白边、留白、边框或圆角框",
+            "严禁出现手机、白色手机壳、壳体轮廓/圆角、镜头模组/孔、闪光灯、按键、手、透视、投影、反光、展示台、照片边框、按钮或任何 UI",
+            "镜头或手遮住的印花按周围纹理补齐",
+            "保留印花主主体、姿态、配色、装饰、可辨文字与标志，除非用户明确要求修改",
+            "同一主体默认只留最大版本，删除小副本",
+            "用户明确要求多个主体时遵从",
+            "参考画布 1132 × 2264 px",
+            "主体完整落在紫色打印区与黄色安全框内",
+            "顶部40%和左上摄像头对应区只放背景与非关键装饰",
+            "背景风格协调并满铺四边",
             "绘画方式：平面插画",
         ):
             self.assertIn(requirement, prompt)
@@ -54,6 +57,15 @@ class PrintWorkflowTests(unittest.TestCase):
         )
         self.assertIn("保留两个并列人物", explicit_multiple_prompt)
         self.assertIn("用户明确要求多个主体时遵从", explicit_multiple_prompt)
+        text_removal_prompt = app.build_image_prompt(
+            "移除全部文字",
+            "平面插画",
+            "满版",
+            "seedream-image-v5.0-pro",
+            direct=True,
+            reference=True,
+        )
+        self.assertIn("移除全部文字", text_removal_prompt)
 
     def test_reference_subject_composites_original_cutout_over_generated_background(self):
         source = Image.new("RGBA", (100, 140), (255, 255, 255, 255))
