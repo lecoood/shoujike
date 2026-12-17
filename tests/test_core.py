@@ -44,7 +44,14 @@ class PrintWorkflowTests(unittest.TestCase):
                 self.assertNotIn("?", prompt)
                 self.assertNotIn("\ufffd", prompt)
 
-        for requirement in ("参考图", "壳面", "平面印花", "手机壳商品照", "摄像头", "铺满四边"):
+        for requirement in (
+            "完整的 1:2 竖版平面印花图稿，图案覆盖整幅画布",
+            "若参考图包含实物展示，只取其中的印花内容",
+            "若参考图为平面图案，保留主体并按原风格延展背景",
+            "顶部40%只放背景与非关键装饰",
+            "横向20%–80%、纵向40%–90%",
+            "背景色彩与质感和主体协调，连续铺满四边",
+        ):
             self.assertIn(requirement, reference_prompt)
         for requirement in ("主体", "黄色安全线", "镜头", "背景"):
             self.assertIn(requirement, direct_prompt)
@@ -76,19 +83,21 @@ class PrintWorkflowTests(unittest.TestCase):
             reference=True,
         )
         for requirement in (
-            "最高优先级：只提取参考图中壳面已印刷的图案，重绘为满版平面印花，不复现手机壳商品照",
-            "只输出完整、无边框、铺满四边的 1:2 竖向矩形印花",
-            "禁止出现手机、手机壳、白色壳体、壳边、圆角、摄像头模组、镜头孔、闪光灯、按键、手、透视、投影、阴影、反光、白边、照片边框、展示场景或界面",
-            "镜头遮挡处用相邻印花纹理补齐",
-            "同一主体只保留最大一个，删除重复小副本",
-            "保留印花原有主体、配色、装饰及可辨文字标志",
-            "参考构图画布 1132 × 2264 px（1:2）",
-            "主体完整位于紫色打印区与黄色安全框",
-            "顶部40%和左上摄像头对应区只放背景",
-            "结尾优先级：忽略参考照中的手机硬件，最终只生成无壳、无镜头的平面印花",
+            "竖版平面印花图稿，图案覆盖整幅画布",
+            "若参考图包含实物展示，只取其中的印花内容",
+            "若参考图为平面图案，保留主体并按原风格延展背景",
+            "构图画布 1132 × 2264 px（1:2）",
+            "主体完整位于紫色打印区和黄色安全框",
+            "整体宽≤60%、高≤31%、横向20%–80%、纵向40%–90%",
+            "顶部40%只放背景与非关键装饰",
+            "同一主体默认只保留一个最大版本",
+            "背景色彩与质感和主体协调，连续铺满四边",
             "绘画方式：平面插画",
         ):
             self.assertIn(requirement, prompt)
+        self.assertNotIn("摄像头", prompt)
+        self.assertNotIn("镜头孔", prompt)
+        self.assertNotIn("手机壳", prompt)
         self.assertLessEqual(len(prompt), 600)
 
         explicit_multiple_prompt = app.build_image_prompt(

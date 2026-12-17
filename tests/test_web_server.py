@@ -28,17 +28,15 @@ DIRECT_SUBJECT_REQUIREMENTS = (
 
 
 REFERENCE_PROMPT_REQUIREMENTS = (
-    "最高优先级：只提取参考图中壳面已印刷的图案，重绘为满版平面印花，不复现手机壳商品照",
-    "只输出完整、无边框、铺满四边的 1:2 竖向矩形印花",
-    "禁止出现手机、手机壳、白色壳体、壳边、圆角、摄像头模组、镜头孔、闪光灯、按键、手、透视、投影、阴影、反光、白边、照片边框、展示场景或界面",
-    "镜头遮挡处用相邻印花纹理补齐",
-    "顶部40%和左上摄像头对应区只放背景",
-    "背景色彩、质感和主题与主体协调，连续铺满四边，不留大片空白",
-    "主体完整位于紫色打印区与黄色安全框，宽≤60%、高≤31%、横向20%–80%、纵向40%–90%",
-    "同一主体只保留最大一个，删除重复小副本；用户明确要求多个主体时遵从",
-    "保留印花原有主体、配色、装饰及可辨文字标志，除非用户明确要求修改",
-    "结尾优先级：忽略参考照中的手机硬件，最终只生成无壳、无镜头的平面印花",
-    "参考构图画布 1132 × 2264 px（1:2）",
+    "优先生成一张完整的 1:2 竖版平面印花图稿，图案覆盖整幅画布",
+    "若参考图包含实物展示，只取其中的印花内容，忽略承载物与环境",
+    "若参考图为平面图案，保留主体并按原风格延展背景，不添加承载物",
+    "构图画布 1132 × 2264 px（1:2）",
+    "顶部40%只放背景与非关键装饰",
+    "主体完整位于紫色打印区和黄色安全框",
+    "整体宽≤60%、高≤31%、横向20%–80%、纵向40%–90%",
+    "同一主体默认只保留一个最大版本，用户明确要求多个主体时遵从",
+    "背景色彩与质感和主体协调，连续铺满四边，不留大片空白",
 )
 
 
@@ -1140,6 +1138,63 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(self.request("GET", reference_url).status_code, 404)
         second = self.request("GET", f"/api/artworks/{reused_job['artwork_id']}").json()
         self.assertEqual(self.request("GET", second["reference_image_url"]).content, sent_image)
+
+    def test_reference_prompt_supports_flat_art_and_case_photo_inputs(self):
+        self.save_seedream_profile()
+        fields = {
+            "profile_id": "seedream-test",
+            "prompt": "保留蓝金配色",
+            "style": web_server.STYLE_OPTIONS[0],
+            "placement": "满版",
+        }
+        preview = self.request("POST", "/api/prompt-preview", json={**fields, "reference": True})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        prompt = preview.json()["prompt"]
+        for requirement in REFERENCE_PROMPT_REQUIREMENTS:
+            self.assertIn(requirement, prompt)
+        self.assertNotIn("摄像头", prompt)
+        self.assertNotIn("镜头孔", prompt)
+        self.assertNotIn("禁止出现手机", prompt)
+        self.assertNotIn("手机壳", prompt)
+        self.assertNotIn("?", prompt)
+        self.assertNotIn("\ufffd", prompt)
+        self.assertLessEqual(len(prompt), 600)
+
+        flat_art = Image.new("RGBA", (64, 128), (0, 0, 0, 0))
+        ImageDraw.Draw(flat_art).ellipse((12, 24, 52, 96), fill=(224, 177, 52, 255))
+        case_photo = Image.new("RGB", (96, 192), "white")
+        case_draw = ImageDraw.Draw(case_photo)
+        case_draw.rounded_rectangle((12, 4, 84, 188), radius=12, fill=(38, 53, 91))
+        case_draw.rectangle((18, 10, 46, 44), fill=(235, 232, 219))
+        case_draw.ellipse((22, 13, 32, 23), fill=(20, 20, 24))
+
+        upload_inputs = []
+        for filename, image in (("flat-art.png", flat_art), ("case-photo.png", case_photo)):
+            encoded = io.BytesIO()
+            image.save(encoded, format="PNG")
+            upload_inputs.append((filename, encoded.getvalue()))
+
+        generated = Image.new("RGB", (64, 128), "navy")
+        with patch.object(web_server, "generate_image", return_value=generated) as generate:
+            for filename, encoded in upload_inputs:
+                response = self.request(
+                    "POST",
+                    "/api/generations/reference",
+                    data=fields,
+                    files={"file": (filename, encoded, "image/png")},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                job = self.wait_for_generation(response.json()["job_id"])
+                self.assertEqual(job["status"], "succeeded", job)
+
+        self.assertEqual(generate.call_count, 2)
+        for call in generate.call_args_list:
+            self.assertEqual(call.args[4], prompt)
+            self.assertEqual(call.kwargs["output_size"], "1504x3008")
+        self.assertNotEqual(
+            generate.call_args_list[0].kwargs["reference_image"],
+            generate.call_args_list[1].kwargs["reference_image"],
+        )
 
     def test_reference_generation_does_not_require_subject_segmentation(self):
         self.save_seedream_profile()
