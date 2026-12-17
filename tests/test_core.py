@@ -20,7 +20,7 @@ from workbench_core import (
 
 
 class PrintWorkflowTests(unittest.TestCase):
-    def test_reference_prompt_requests_full_bleed_background_matching_the_preserved_subject(self):
+    def test_reference_prompt_reconstructs_one_subject_and_avoids_camera_area(self):
         prompt = app.build_image_prompt(
             "",
             "平面插画",
@@ -31,14 +31,28 @@ class PrintWorkflowTests(unittest.TestCase):
         )
         for requirement in (
             "参考画布 1132 × 2264 px，比例 1:2",
-            "主体由工作台从原图保留后合成",
-            "根据参考图主体的颜色、材质、纹理和主题设计协调背景",
-            "只画背景，不重画或添加主体、文字、标志",
-            "背景连续铺满四边，不留白边、纯白底和大块空白",
-            "除非用户明确要求白底",
+            "根据参考图重绘完整平面印花",
+            "默认只出现一次主主体",
+            "不添加同一主体的缩小副本、重复图像、贴纸或画中画",
+            "主体及必留元素作为一组，完整落入黄色安全区",
+            "顶部 40% 和左上角镜头开孔区域只放连续背景与非关键装饰",
+            "背景与主体协调并铺满四边",
+            "实拍壳图只还原壳面印花，去掉手机、镜头、手和展示背景",
+            "绘画方式：平面插画",
         ):
             self.assertIn(requirement, prompt)
         self.assertLessEqual(len(prompt), 600)
+
+        explicit_multiple_prompt = app.build_image_prompt(
+            "保留两个并列人物",
+            "平面插画",
+            "满版",
+            "seedream-image-v5.0-pro",
+            direct=True,
+            reference=True,
+        )
+        self.assertIn("保留两个并列人物", explicit_multiple_prompt)
+        self.assertIn("用户明确要求多个主体时遵从", explicit_multiple_prompt)
 
     def test_reference_subject_composites_original_cutout_over_generated_background(self):
         source = Image.new("RGBA", (100, 140), (255, 255, 255, 255))

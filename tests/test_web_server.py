@@ -27,12 +27,14 @@ DIRECT_SUBJECT_REQUIREMENTS = (
 )
 
 
-REFERENCE_BACKGROUND_REQUIREMENTS = (
+REFERENCE_PROMPT_REQUIREMENTS = (
     "参考画布 1132 × 2264 px，比例 1:2",
-    "主体由工作台从原图保留后合成",
-    "根据参考图主体的颜色、材质、纹理和主题设计协调背景",
-    "只画背景，不重画或添加主体、文字、标志",
-    "背景连续铺满四边，不留白边、纯白底和大块空白",
+    "根据参考图重绘完整平面印花",
+    "默认只出现一次主主体",
+    "不添加同一主体的缩小副本、重复图像、贴纸或画中画",
+    "顶部 40% 和左上角镜头开孔区域只放连续背景与非关键装饰",
+    "背景与主体协调并铺满四边",
+    "实拍壳图只还原壳面印花，去掉手机、镜头、手和展示背景",
 )
 
 
@@ -1052,7 +1054,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(preview.status_code, 200, preview.text)
         prompt = preview.json()["prompt"]
         self.assertIn("参考图", prompt)
-        for requirement in REFERENCE_BACKGROUND_REQUIREMENTS:
+        for requirement in REFERENCE_PROMPT_REQUIREMENTS:
             self.assertIn(requirement, prompt)
         self.assertLessEqual(len(prompt), 600)
 
@@ -1064,7 +1066,11 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         generated = Image.new("RGB", (64, 128), "navy")
         with (
             patch.object(web_server, "generate_image", return_value=generated) as generate,
-            patch.object(web_server, "segment_customer_subject", side_effect=self.mock_reference_subject) as segment,
+            patch.object(
+                web_server,
+                "segment_customer_subject",
+                side_effect=AssertionError("reference generation must not reinsert the source subject"),
+            ) as segment,
         ):
             response = self.request(
                 "POST", "/api/generations/reference", data=fields,
@@ -1095,9 +1101,10 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             composite = self.request("GET", artwork["image_url"])
             self.assertEqual(composite.status_code, 200, composite.text)
             with Image.open(io.BytesIO(composite.content)) as finished:
-                self.assertEqual(finished.size, (1504, 3008))
+                self.assertEqual(finished.size, generated.size)
                 self.assertEqual(finished.getpixel((0, 0))[:3], (0, 0, 128))
-                self.assertNotEqual(finished.getpixel((752, 2300))[:3], (0, 0, 128))
+                self.assertEqual(finished.getpixel((32, 64))[:3], (0, 0, 128))
+            segment.assert_not_called()
             reference_url = artwork["reference_image_url"]
             saved_image = self.request("GET", reference_url)
             self.assertEqual(saved_image.status_code, 200)
@@ -1123,14 +1130,14 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertEqual(generate.call_count, 2)
             self.assertIn(description, generate.call_args.args[4])
             self.assertEqual(generate.call_args.kwargs["reference_image"], sent_image)
-            self.assertEqual(segment.call_count, 2)
+            segment.assert_not_called()
 
         self.assertEqual(self.request("DELETE", artwork_url).status_code, 204)
         self.assertEqual(self.request("GET", reference_url).status_code, 404)
         second = self.request("GET", f"/api/artworks/{reused_job['artwork_id']}").json()
         self.assertEqual(self.request("GET", second["reference_image_url"]).content, sent_image)
 
-    def test_reference_subject_segmentation_failure_stops_before_paid_generation(self):
+    def test_reference_generation_does_not_require_subject_segmentation(self):
         self.save_seedream_profile()
         fields = {
             "profile_id": "seedream-test",
@@ -1139,9 +1146,15 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         }
         image = io.BytesIO()
         Image.new("RGB", (96, 96), "white").save(image, format="PNG")
+        generated = Image.new("RGB", (64, 128), "navy")
         with (
-            patch.object(web_server, "segment_customer_subject", side_effect=RuntimeError("subject segmentation failed")),
-            patch.object(web_server, "generate_image") as generate,
+            patch.object(
+                web_server,
+                "segment_customer_subject",
+                side_effect=AssertionError("reference generation should not segment the reference image"),
+            ) as segment,
+            patch.object(web_server, "generate_image", return_value=generated) as generate,
+            patch.object(web_server, "_render_artwork_scene"),
         ):
             response = self.request(
                 "POST",
@@ -1151,10 +1164,10 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 200, response.text)
             job = self.wait_for_generation(response.json()["job_id"])
-            self.assertEqual(job["status"], "failed", job)
-            self.assertIn("subject segmentation failed", job["message"])
-            self.assertFalse(job["artwork_id"])
-            generate.assert_not_called()
+            self.assertEqual(job["status"], "succeeded", job)
+            self.assertTrue(job["artwork_id"])
+            generate.assert_called_once()
+            segment.assert_not_called()
 
     def test_invalid_reference_upload_and_unsupported_model_are_rejected_before_queuing(self):
         self.save_seedream_profile()
@@ -1199,7 +1212,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         preview = self.request("POST", "/api/prompt-preview", json={**fields, "reference": True})
         self.assertEqual(preview.status_code, 200, preview.text)
         prompt = preview.json()["prompt"]
-        for requirement in REFERENCE_BACKGROUND_REQUIREMENTS:
+        for requirement in REFERENCE_PROMPT_REQUIREMENTS:
             self.assertIn(requirement, prompt)
 
         def mocked_image(*_args, output_size, reference_image):

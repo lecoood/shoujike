@@ -65,12 +65,16 @@ DIRECT_COMPOSITION_GUIDANCE = (
     "背景自然连续铺满四边。只画平面印花，不画参考线、遮罩颜色、手机壳或镜头。"
     "上述限制优先于大特写、主体靠上、标志放顶部或其他会导致越界的描述。"
 )
-REFERENCE_BACKGROUND_GUIDANCE = (
+REFERENCE_IMAGE_GUIDANCE = (
     f"参考画布 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px，比例 1:2。"
-    "参考图主体由工作台从原图保留后合成，你只为主体创作协调的印花背景层。"
-    "根据参考图主体的颜色、材质、纹理和主题设计协调背景，让背景与主体整体风格一致。"
-    "只画背景，不重画或添加主体、文字、标志。背景连续铺满四边，不留白边、纯白底和大块空白。"
-    "默认避免大块纯白，除非用户明确要求白底。不要画手机壳、镜头孔、展示样机或水印。"
+    "根据参考图重绘完整平面印花，尽量保留主主体的主题、姿态、配色、风格和关键细节。"
+    "默认只出现一次主主体，不添加同一主体的缩小副本、重复图像、贴纸或画中画；用户明确要求多个主体时遵从。"
+    "主体及必留元素作为一组，完整落入黄色安全区，宽不超过画布 60%、高不超过 31%，"
+    "位于横向 20%–80%、纵向 40%–90%，底边靠近 90%。"
+    "顶部 40% 和左上角镜头开孔区域只放连续背景与非关键装饰，不放主体、文字或标志。"
+    "背景与主体协调并铺满四边。绘画方式遵循所选风格，配色按提示词或主题执行。"
+    "实拍壳图只还原壳面印花，去掉手机、镜头、手和展示背景，并补画遮挡处；"
+    "不要输出机壳、镜头结构、手持样机或水印。"
 )
 
 SCENE_NAMES = [
@@ -166,18 +170,18 @@ def build_image_prompt(
     prompt: str, style: str, placement: str, model: str = "", *, direct: bool = False, reference: bool = False,
 ) -> str:
     if direct:
-        instructions = (
-            "保留参考图可见的主体、配色、风格、纹理与细节，按补充要求调整。"
-            "保持主体姿态，原主体靠上时整组下移。实拍参考图只还原印在产品表面的图案，校正成正视平面，以周围纹理补画被遮挡的区域。",
-            DIRECT_COMPOSITION_GUIDANCE,
-        ) if reference else (
-            "产品模板：UV Apple iPhone 17 Pro Max 天眼阶梯",
-            f"绘画方式：{style}。构图：{placement}。{AUTO_PALETTE_GUIDANCE}",
-            DIRECT_COMPOSITION_GUIDANCE,
-        )
-        if reference:
-            instructions = (REFERENCE_BACKGROUND_GUIDANCE,)
         custom_prompt = prompt.strip()
+        if reference:
+            instructions = (
+                f"绘画方式：{style}。配色：{AUTO_PALETTE_GUIDANCE}",
+                REFERENCE_IMAGE_GUIDANCE,
+            )
+        else:
+            instructions = (
+                "产品模板：UV Apple iPhone 17 Pro Max 天眼阶梯",
+                f"绘画方式：{style}。构图：{placement}。{AUTO_PALETTE_GUIDANCE}",
+                DIRECT_COMPOSITION_GUIDANCE,
+            )
         enriched = "\n".join((custom_prompt, *instructions) if custom_prompt or not reference else instructions)
         if model.strip().lower() == PROVIDER_OPTIONS["tokenhub_seedream"]["model"] and len(enriched) > SEEDREAM_PROMPT_MAX_CHARS:
             available = SEEDREAM_PROMPT_MAX_CHARS - len("\n".join(("", *instructions)))

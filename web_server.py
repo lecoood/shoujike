@@ -75,7 +75,6 @@ from workbench_core import (
     build_image_prompt,
     build_template_overlay,
     check_direct_artwork_format,
-    composite_reference_subject,
     compose_customer_subject,
     ensure_scenes,
     fit_print_canvas,
@@ -84,7 +83,6 @@ from workbench_core import (
     load_calibrations,
     load_json,
     model_profile_from_data,
-    prepare_reference_subject,
     render_scene,
     resolve_direct_artwork_review,
     safe_name,
@@ -1351,46 +1349,32 @@ def _generate_for_job(job_id, body, profile, api_key, reference_image):
 def _run_generation(
     job_id: str, body: dict[str, Any], profile: ModelProfile, api_key: str, reference_file: BinaryIO | None = None,
 ) -> None:
-    _update_job(job_id, status="running", stage="generating", progress=2, message="正在调用图像模型。")
+    is_reference_generation = reference_file is not None
+    _update_job(
+        job_id,
+        status="running",
+        stage="generating",
+        progress=2,
+        message="正在根据参考图重绘完整印花。" if is_reference_generation else "正在调用图像模型。",
+    )
     prompt = body["prompt"].strip()
     style = body["style"]
     placement = body["placement"]
     try:
         reference_image = None
-        reference_source = None
-        subject_overlay = None
         if reference_file is not None:
             with reference_file:
                 reference_image = reference_file.read()
         if reference_image is not None:
             _update_job(
                 job_id,
-                stage="preparing_subject",
-                progress=2,
-                message="正在识别参考图主体并安排印刷构图。",
-            )
-            with Image.open(io.BytesIO(reference_image)) as opened:
-                reference_source = ImageOps.exif_transpose(opened).convert("RGBA")
-            subject_mask, subject_bounds, _confidence = segment_customer_subject(reference_source)
-            output_width, output_height = map(int, body["output_size"].split("x", 1))
-            subject_overlay = prepare_reference_subject(
-                reference_source,
-                subject_mask,
-                subject_bounds,
-                (output_width, output_height),
-            )
-            _update_job(
-                job_id,
                 stage="generating",
-                progress=5,
-                message="主体已保留，正在生成与主体协调的满版背景。",
+                progress=3,
+                message="模型正在按安全构图重绘主体与协调背景。",
             )
         image = _generate_for_job(job_id, body, profile, api_key, reference_image)
         image = ImageOps.exif_transpose(image)
         composition_check = check_direct_artwork_format(image)
-        if subject_overlay is not None and composition_check["status"] != "incompatible":
-            image = composite_reference_subject(image, subject_overlay)
-            composition_check = check_direct_artwork_format(image)
         artwork_id = uuid.uuid4().hex
         folder = _artwork_folder(artwork_id, create=True)
         image_path = folder / "artwork.png"
