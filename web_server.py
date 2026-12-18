@@ -114,7 +114,7 @@ PRINT_PREVIEW_LOCKS: dict[str, threading.Lock] = {}
 PRINT_PREVIEW_LOCKS_GUARD = threading.Lock()
 IMAGE_CACHE_CONTROL = "private, max-age=31536000, immutable"
 TEMPLATE_OVERLAY: Image.Image | None = None
-DIRECT_RENDERER_VERSION = "direct-full-frame-1"
+DIRECT_RENDERER_VERSION = "direct-full-frame-2-pale-highlight-protection"
 PROVIDER_LABELS = {
     "tokenhub_seedream": "TokenHub · Seedream v5 Pro",
     "tokenhub_hy": "TokenHub · Hy Image 3.5",

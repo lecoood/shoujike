@@ -503,6 +503,54 @@ class PrintWorkflowTests(unittest.TestCase):
         outputs = [app.render_scene(path, artwork, calibrations[index]) for index, path in enumerate(scenes)]
         self.assertEqual([image.size for image in outputs], [(1000, 1000)] * 8)
 
+    def test_scene_highlights_preserve_pale_artwork_texture(self):
+        width = height = 32
+        base = np.full((height, width, 3), 100, dtype=np.uint8)
+        mask = np.full((height, width), 255, dtype=np.uint8)
+        illumination = np.full((height, width), 58, dtype=np.uint8)
+        illumination[: height // 2] = 142
+        target = np.asarray(
+            [[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]],
+            dtype=np.float32,
+        )
+        source = np.asarray(
+            [[0, 0], [core.MOCKUP_WIDTH - 1, 0],
+             [core.MOCKUP_WIDTH - 1, core.MOCKUP_HEIGHT - 1],
+             [0, core.MOCKUP_HEIGHT - 1]],
+            dtype=np.float32,
+        )
+        transform = cv2.getPerspectiveTransform(source, target)
+        assets = core._SceneAssets(base, mask, illumination, transform, ())
+
+        artwork = np.zeros((core.MOCKUP_HEIGHT, core.MOCKUP_WIDTH, 4), dtype=np.uint8)
+        artwork[:, :, 3] = 255
+        # Pale beige highlights would clip without protection. Darker grain details
+        # remain distinguishable after the scene light is applied.
+        artwork[:, : core.MOCKUP_WIDTH // 3, :3] = (210, 195, 170)
+        artwork[:, core.MOCKUP_WIDTH // 3 : 2 * core.MOCKUP_WIDTH // 3, :3] = (248, 246, 242)
+        artwork[:, 2 * core.MOCKUP_WIDTH // 3 :, :3] = (80, 70, 60)
+        for x in range(70, 430, 70):
+            artwork[:, x : x + 35, :3] = (120, 105, 85)
+        art_image = Image.fromarray(artwork, "RGBA")
+
+        with patch.object(core, "_scene_assets", return_value=assets):
+            output = np.asarray(core.render_scene(Path("scene.png"), art_image, {"quad": [1, 2, 3, 4]}))
+
+        # The scene median is 100, so the bright half receives the maximum 1.42 factor.
+        # The beige highlight stays below clipping and its source texture remains visible.
+        beige_light = output[8, 4:8].astype(np.int16)
+        self.assertLess(int(beige_light[:, 0].max()), 255)
+        self.assertGreater(int(beige_light[:, 0].max() - beige_light[:, 0].min()), 5)
+        self.assertLess(int(beige_light[:, 0].mean()), 250)
+
+        # Near-white pixels receive no additional highlight, while dark art keeps it.
+        white_light = output[8, 16, :].astype(np.int16)
+        self.assertTrue(np.all(white_light <= np.asarray((248, 246, 242)) + 2))
+        dark_light = output[8, 28, :].astype(np.int16)
+        np.testing.assert_allclose(dark_light, np.asarray((80, 70, 60)) * 1.42, atol=3)
+        dark_shadow = output[24, 28, :].astype(np.int16)
+        np.testing.assert_allclose(dark_shadow, np.asarray((80, 70, 60)) * 0.58, atol=3)
+
     def test_scenes_five_through_eight_restore_psd_camera_details(self):
         camera_layers = {5: 8, 6: 7, 7: 11, 8: 6}
         production = Image.new("RGBA", (app.PRINT_WIDTH, app.PRINT_HEIGHT), (40, 170, 220, 255))

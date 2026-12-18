@@ -1080,6 +1080,22 @@ def _scene_assets(base_path: Path, calibration: dict[str, Any]) -> _SceneAssets:
     return assets
 
 
+def _protect_light_artwork_details(rgb: np.ndarray, light_factor: np.ndarray) -> np.ndarray:
+    """Reduce scene highlights over bright artwork while retaining its shadows."""
+    source_luminance = (
+        rgb[:, :, 0].astype(np.float32) * 0.2126
+        + rgb[:, :, 1].astype(np.float32) * 0.7152
+        + rgb[:, :, 2].astype(np.float32) * 0.0722
+    ) / 255.0
+    transition = np.clip((0.90 - source_luminance) / (0.90 - 0.55), 0.0, 1.0)
+    highlight_weight = transition * transition * (3.0 - 2.0 * transition)
+    return np.where(
+        light_factor > 1.0,
+        1.0 + (light_factor - 1.0) * highlight_weight,
+        light_factor,
+    )
+
+
 def render_scene(base_path: Path, art: Image.Image, calibration: dict[str, Any] | None) -> Image.Image:
     if not calibration or len(calibration.get("quad", [])) != 4:
         raise ValueError("PSD 智能对象透视范围缺失，无法渲染该场景")
@@ -1102,7 +1118,9 @@ def render_scene(base_path: Path, art: Image.Image, calibration: dict[str, Any] 
         sample = illumination[alpha_bytes > 8]
         baseline = float(np.median(sample)) if sample.size else 128.0
         light_factor = np.clip(illumination.astype(np.float32) / max(1.0, baseline), 0.58, 1.42)
-        lit_rgb = (warped_rgb[region].astype(np.float32) * light_factor[:, :, None]).clip(0, 255).astype(np.uint8)
+        artwork_rgb = warped_rgb[region]
+        protected_factor = _protect_light_artwork_details(artwork_rgb, light_factor)
+        lit_rgb = (artwork_rgb.astype(np.float32) * protected_factor[:, :, None]).clip(0, 255).astype(np.uint8)
         alpha = alpha_bytes.astype(np.float32)[:, :, None] / 255.0
         composed[region] = (
             lit_rgb.astype(np.float32) * alpha + assets.base[region].astype(np.float32) * (1 - alpha)
