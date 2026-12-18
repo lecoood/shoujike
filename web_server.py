@@ -130,6 +130,7 @@ SESSION_COOKIE = "imprint_session"
 TEMPORARY_HTTP_ORIGIN = "http://81.70.213.82:8088"
 SETTINGS_LOCK = threading.RLock()
 EXPORT_INDEX_LOCK = threading.RLock()
+EXPORT_SCOPE_LOCKS: dict[Path, threading.Lock] = {}
 
 
 def public_origin():
@@ -336,6 +337,40 @@ def _load_export_records_locked() -> list[dict[str, Any]]:
 def _load_export_records() -> list[dict[str, Any]]:
     with EXPORT_INDEX_LOCK:
         return list(_load_export_records_locked())
+
+
+def _export_scope_lock() -> threading.Lock:
+    with EXPORT_INDEX_LOCK:
+        return EXPORT_SCOPE_LOCKS.setdefault(_export_index_path(), threading.Lock())
+
+
+def _export_timestamp(record: dict[str, Any]) -> float:
+    try:
+        return datetime.fromisoformat(str(record.get("exported_at", ""))).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return float("-inf")
+
+
+def _next_export_product_id(records: list[dict[str, Any]]) -> str:
+    numbered = []
+    for record in records:
+        product_id = str(record["product_id"])
+        if len(product_id) > 120:
+            continue
+        match = re.fullmatch(r"([A-Za-z0-9._-]*?)([0-9]+)", product_id)
+        if match:
+            prefix, suffix = match.groups()
+            numbered.append((prefix, suffix, _export_timestamp(record)))
+    if not numbered:
+        return "SH01"
+
+    # Prefer the last registered record when timestamps have the same resolution.
+    prefix, last_suffix, _ = max(reversed(numbered), key=lambda item: item[2])
+    highest = max(int(suffix) for name, suffix, _ in numbered if name.casefold() == prefix.casefold())
+    product_id = f"{prefix}{highest + 1:0{len(last_suffix)}d}"
+    if len(product_id) > 120:
+        raise HTTPException(status_code=400, detail="自动商品 ID 超过 120 个字符，请手动输入更短的编号。")
+    return product_id
 
 
 def _exported_artwork_ids() -> set[str]:
@@ -2305,6 +2340,12 @@ def list_exports():
     return {"exports": public_records}
 
 
+@app.get("/api/exports/next-product-id")
+def next_export_product_id():
+    product_id = _next_export_product_id(_load_export_records())
+    return JSONResponse({"product_id": product_id}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/artworks/{artwork_id}")
 def get_artwork(artwork_id: str):
     return _public_artwork(_load_artwork(artwork_id))
@@ -2794,14 +2835,21 @@ async def export_artwork(artwork_id: str, body: dict[str, Any]):
 
 def _export_artwork(artwork_id: str, body: dict[str, Any]):
     zip_path = None
-    with _print_preview_lock(artwork_id):
+    with _export_scope_lock(), _print_preview_lock(artwork_id):
         artwork = _load_artwork(artwork_id)
-        product_id = str(body.get("product_id", "")).strip()
-        if not product_id or len(safe_name(product_id)) > 120:
+        requested_id = body.get("product_id")
+        requested_id = "" if requested_id is None else str(requested_id).strip()
+        # Import history before creating the ZIP so an in-flight export is never imported as history.
+        try:
+            records = _load_export_records()
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        product_id = safe_name(requested_id) if requested_id else _next_export_product_id(records)
+        if len(product_id) > 120:
             raise HTTPException(status_code=400, detail="请填写不超过 120 个文件名字符的商品 ID。")
         try:
             zip_path = _create_delivery(artwork, product_id)
-            record = _record_export(artwork, zip_path, safe_name(product_id))
+            record = _record_export(artwork, zip_path, product_id)
         except Exception as exc:
             if zip_path is not None:
                 with suppress(OSError):
@@ -2813,7 +2861,7 @@ def _export_artwork(artwork_id: str, body: dict[str, Any]):
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     public_record = _public_export_record(record)
     return {
-        "product_id": safe_name(product_id),
+        "product_id": product_id,
         "download_url": public_record["download_url"],
         "export": public_record,
     }

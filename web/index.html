@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/style.css?v=20261217.3">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
   <script defer src="/static/reference_queue.js?v=20261216.9"></script>
-  <script defer src="/static/app.js?v=20261218.1"></script>
+  <script defer src="/static/app.js?v=20261218.2"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -233,7 +233,7 @@
         <div class="delivery-layout">
           <section class="panel delivery-form"><div class="panel-heading"><div><span class="step">01</span><h2>创建交付包</h2></div></div>
             <div class="field"><label for="delivery-artwork">选择作品</label><select id="delivery-artwork"><option value="">选择已保存作品</option></select></div>
-            <div class="field"><label for="product-id">商品 ID</label><input id="product-id" placeholder="例如 CASE-001"></div>
+            <div class="field"><label for="product-id">商品 ID</label><input id="product-id" maxlength="120" placeholder="留空自动编号" aria-describedby="product-id-hint"><small id="product-id-hint" class="muted">可手动修改，清空后自动编号。最终编号以交付包为准。</small></div>
             <div class="delivery-contents"><strong>交付包内容</strong><span>500 DPI 生产 TIFF</span><span>合成检查 PNG</span><span>8 张商品场景 JPG</span><span>交付参数清单 JSON</span></div>
             <p class="form-message hidden" id="delivery-composition-message" role="status"></p>
             <button class="button-primary full-button" id="export-button">打包并下载</button><div class="form-message" id="delivery-message" role="status"></div>
@@ -295,9 +295,9 @@
   <dialog id="review-export-dialog" class="prompt-dialog review-export-dialog" aria-labelledby="review-export-title">
     <button class="dialog-close" id="close-review-export" aria-label="关闭">×</button>
     <h2 id="review-export-title">导出生产文件与商品图</h2>
-    <p class="review-export-description">填写商品 ID，用于生产文件和 8 张商品图的统一命名。</p>
+    <p class="review-export-description" id="review-product-id-hint">商品 ID 可手动修改，清空后自动编号。最终编号以交付包为准。</p>
     <form id="review-export-form">
-      <div class="field"><label for="review-product-id">商品 ID</label><input id="review-product-id" maxlength="120" required placeholder="例如 CASE-001"></div>
+      <div class="field"><label for="review-product-id">商品 ID</label><input id="review-product-id" maxlength="120" placeholder="留空自动编号" aria-describedby="review-product-id-hint"></div>
       <p class="form-message" id="review-export-message" role="status"></p>
       <div class="review-export-actions"><button class="button-secondary" id="cancel-review-export" type="button">返回预览</button><button class="button-primary" id="review-export-submit" type="submit">生成并下载</button></div>
     </form>

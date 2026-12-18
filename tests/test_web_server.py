@@ -164,6 +164,30 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         web_server.save_json(folder / "artwork.json", asdict(artwork))
         return folder
 
+    def save_export_fixture(self, artwork_id, product_id, *, account_id=None, created_at="2025-01-02T03:04:05"):
+        root = web_server.EXPORT_DIR
+        if account_id:
+            root = root / "members" / account_id
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / f"{uuid.uuid4().hex}--{product_id}.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(f"{product_id}/delivery_manifest.json", json.dumps({
+                "artwork_id": artwork_id,
+                "product_id": product_id,
+                "created_at": created_at,
+            }))
+        return path
+
+    def mock_delivery(self, artwork, product_id):
+        account = web_server.ACCOUNT.get()
+        member_id = account["id"] if account and account["role"] == "member" else None
+        return self.save_export_fixture(artwork.artwork_id, product_id, account_id=member_id)
+
+    def next_export_product_id(self, **request_options):
+        response = self.request("GET", "/api/exports/next-product-id", **request_options)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["product_id"]
+
     def test_local_workbench_serves_template_and_rejects_non_local_host(self):
         page = self.request("GET", "/")
         self.assertEqual(page.status_code, 200)
@@ -897,13 +921,115 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                     archive.read(f"CASE_001/CASE_001_scene_{index:02d}.jpg") == expected_jpg.getvalue(),
                     f"Scene {index} export diverged from the preview",
                 )
-        second_export = self.request("POST", f"{artwork_url}/export", json={"product_id": "CASE-002"})
+        self.assertEqual(self.next_export_product_id(), "CASE_002")
+        second_export = self.request("POST", f"{artwork_url}/export", json={})
         self.assertEqual(second_export.status_code, 200, second_export.text)
-        self.assertNotEqual(first_record["filename"], second_export.json()["export"]["filename"])
+        second_result = second_export.json()
+        self.assertEqual(second_result["product_id"], "CASE_002")
+        self.assertNotEqual(first_record["filename"], second_result["export"]["filename"])
+        second_download = self.request("GET", second_result["download_url"])
+        self.assertEqual(second_download.status_code, 200)
+        self.assertIn('filename="CASE_002.zip"', second_download.headers["Content-Disposition"])
+        with zipfile.ZipFile(io.BytesIO(second_download.content)) as archive:
+            manifest = json.loads(archive.read("CASE_002/delivery_manifest.json"))
+            self.assertEqual(manifest["product_id"], "CASE_002")
+            self.assertIn("CASE_002/CASE_002_print.tif", archive.namelist())
+            self.assertIn("CASE_002/CASE_002_scene_08.jpg", archive.namelist())
         self.assertEqual(self.request("GET", "/api/artworks").json(), [])
         records = self.request("GET", "/api/exports").json()["exports"]
-        self.assertEqual({item["product_id"] for item in records}, {"CASE_001", "CASE-002"})
+        self.assertEqual({item["product_id"] for item in records}, {"CASE_001", "CASE_002"})
         self.assertEqual(len(records), 2)
+
+    def test_product_id_follows_successful_exports_without_advancing_on_redownload(self):
+        self.save_artwork_fixture("numbered-delivery")
+        path = "/api/artworks/numbered-delivery/export"
+        with patch.object(web_server, "_create_delivery", side_effect=self.mock_delivery):
+            self.assertEqual(self.next_export_product_id(), "SH01")
+            for body, expected, following in (
+                ({}, "SH01", "SH02"),
+                ({"product_id": None}, "SH02", "SH03"),
+                ({"product_id": "ABC007"}, "ABC007", "ABC008"),
+                ({"product_id": "SAMPLE"}, "SAMPLE", "ABC008"),
+                ({"product_id": "  "}, "ABC008", "ABC009"),
+            ):
+                with self.subTest(body=body):
+                    result = self.request("POST", path, json=body)
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertEqual(result.json()["export"]["product_id"], expected)
+                    self.assertEqual(self.next_export_product_id(), following)
+        exports = self.request("GET", "/api/exports").json()["exports"]
+        self.assertEqual({item["product_id"] for item in exports}, {"SH01", "SH02", "ABC007", "SAMPLE", "ABC008"})
+        old_export = next(item for item in exports if item["product_id"] == "SH01")
+        response = self.request("GET", old_export["download_url"])
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('filename="SH01.zip"', response.headers["Content-Disposition"])
+        self.assertEqual(self.next_export_product_id(), "ABC009")
+
+    def test_product_ids_continue_from_highest_suffix_in_each_historical_series(self):
+        self.save_artwork_fixture("historical-numbering")
+        for index, product_id in enumerate(("ABC999", "sh99", "SH04", "SAMPLE"), 1):
+            self.save_export_fixture("historical-numbering", product_id, created_at=f"2025-01-0{index}T03:04:05")
+        path = "/api/artworks/historical-numbering/export"
+        self.assertEqual(self.next_export_product_id(), "SH100")
+        with patch.object(web_server, "_create_delivery", side_effect=self.mock_delivery):
+            automatic = self.request("POST", path, json={})
+            self.assertEqual(automatic.status_code, 200, automatic.text)
+            self.assertEqual(automatic.json()["product_id"], "SH100")
+            manual = self.request("POST", path, json={"product_id": "ABC007"})
+            self.assertEqual(manual.status_code, 200, manual.text)
+            self.assertEqual(manual.json()["product_id"], "ABC007")
+            self.assertEqual(self.next_export_product_id(), "ABC1000")
+
+    def test_concurrent_automatic_exports_use_distinct_numbers(self):
+        artwork_ids = ("numbered-tab-one", "numbered-tab-two")
+        for artwork_id in artwork_ids:
+            self.save_artwork_fixture(artwork_id)
+        ready = threading.Barrier(len(artwork_ids))
+
+        def export_from_tab(artwork_id):
+            self.assertEqual(self.next_export_product_id(), "SH01")
+            ready.wait(timeout=5)
+            result = self.request("POST", f"/api/artworks/{artwork_id}/export", json={})
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()["export"]
+
+        def slow_delivery(artwork, product_id):
+            time.sleep(0.15)
+            return self.mock_delivery(artwork, product_id)
+
+        with patch.object(web_server, "_create_delivery", side_effect=slow_delivery):
+            with ThreadPoolExecutor(max_workers=len(artwork_ids)) as executor:
+                records = list(executor.map(export_from_tab, artwork_ids))
+        self.assertEqual({record["product_id"] for record in records}, {"SH01", "SH02"})
+        self.assertEqual({record["artwork_id"] for record in records}, set(artwork_ids))
+        self.assertEqual(self.next_export_product_id(), "SH03")
+
+    def test_automatic_export_series_are_account_scoped(self):
+        store = web_server.accounts()
+        store.initialize()
+        password = "example-password-123"
+        clients = []
+        for email in ("one@example.test", "two@example.test"):
+            invite = store.invite(email, 7, None, "own", 10, 0, [], False)
+            store.redeem(invite, password, "activate")
+            account_id = next(member["id"] for member in store.members() if member["email"] == email)
+            self.save_artwork_fixture("member-numbered-delivery", account_id=account_id)
+            clients.append({
+                "headers": {"Origin": self.base_url},
+                "cookies": {web_server.SESSION_COOKIE: store.login(email, password, "tests")},
+            })
+        owner, other = clients
+        path = "/api/artworks/member-numbered-delivery/export"
+        with patch.object(web_server, "_create_delivery", side_effect=self.mock_delivery):
+            manual = self.request("POST", path, json={"product_id": "ABC007"}, **owner)
+            self.assertEqual(manual.status_code, 200, manual.text)
+            self.assertEqual(self.next_export_product_id(**owner), "ABC008")
+            self.assertEqual(self.next_export_product_id(**other), "SH01")
+            automatic = self.request("POST", path, json={}, **other)
+            self.assertEqual(automatic.status_code, 200, automatic.text)
+            self.assertEqual(automatic.json()["product_id"], "SH01")
+        self.assertEqual(self.next_export_product_id(**owner), "ABC008")
+        self.assertEqual(self.next_export_product_id(**other), "SH02")
 
     def test_existing_delivery_manifests_are_imported_and_hide_work(self):
         self.save_artwork_fixture("historical-export")
@@ -927,14 +1053,23 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
 
     def test_export_registration_failure_removes_zip_and_keeps_work_listed(self):
         self.save_artwork_fixture("registration-failure")
-        with patch.object(web_server, "_record_export", side_effect=OSError("index unavailable")):
-            response = self.request(
-                "POST", "/api/artworks/registration-failure/export", json={"product_id": "WILL-FAIL"},
-            )
-        self.assertEqual(response.status_code, 422, response.text)
-        self.assertEqual(list(web_server.EXPORT_DIR.glob("*.zip")), [])
-        self.assertEqual([item["artwork_id"] for item in self.request("GET", "/api/artworks").json()], ["registration-failure"])
-        self.assertEqual(self.request("GET", "/api/exports").json()["exports"], [])
+        path = "/api/artworks/registration-failure/export"
+        with patch.object(web_server, "_create_delivery", side_effect=OSError("zip unavailable")):
+            failed_zip = self.request("POST", path, json={})
+        self.assertEqual(failed_zip.status_code, 422, failed_zip.text)
+        self.assertEqual(self.next_export_product_id(), "SH01")
+        with patch.object(web_server, "_create_delivery", side_effect=self.mock_delivery):
+            with patch.object(web_server, "_record_export", side_effect=OSError("index unavailable")):
+                failed_registration = self.request("POST", path, json={})
+            self.assertEqual(failed_registration.status_code, 422, failed_registration.text)
+            self.assertEqual(list(web_server.EXPORT_DIR.glob("*.zip")), [])
+            self.assertEqual([item["artwork_id"] for item in self.request("GET", "/api/artworks").json()], ["registration-failure"])
+            self.assertEqual(self.request("GET", "/api/exports").json()["exports"], [])
+            self.assertEqual(self.next_export_product_id(), "SH01")
+            retried = self.request("POST", path, json={})
+            self.assertEqual(retried.status_code, 200, retried.text)
+            self.assertEqual(retried.json()["product_id"], "SH01")
+            self.assertEqual(self.next_export_product_id(), "SH02")
 
     def test_export_history_is_scoped_to_active_member(self):
         accounts = ("member-one", "member-two")

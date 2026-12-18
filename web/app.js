@@ -106,6 +106,38 @@ async function api(path, options = {}) {
   return payload;
 }
 
+function createProductIdField(input) {
+  let revision = 0;
+  let manual = false;
+  input.addEventListener("input", () => {
+    revision += 1;
+    manual = Boolean(input.value.trim());
+  });
+
+  return {
+    exportBody() {
+      return manual ? { product_id: input.value.trim() } : {};
+    },
+    async refresh() {
+      const request = ++revision;
+      manual = false;
+      input.value = "";
+      input.placeholder = "留空自动编号";
+      try {
+        const result = await api("/api/exports/next-product-id", { cache: "no-store" });
+        if (request !== revision) return;
+        input.value = result.product_id;
+        input.placeholder = result.product_id;
+      } catch {
+        // An automatic export still receives an ID when the preview is unavailable.
+      }
+    },
+  };
+}
+
+const deliveryProductId = createProductIdField($("product-id"));
+const reviewProductId = createProductIdField($("review-product-id"));
+
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -134,7 +166,10 @@ function setScreen(name) {
   $("page-crumb").textContent = labels[name] || "设计工作台";
   if (name === "artworks") renderArtworks({ preserveScroll: false });
   if (name === "exports") renderExports({ preserveScroll: false });
-  if (name === "delivery") fillDeliverySelect();
+  if (name === "delivery") {
+    fillDeliverySelect();
+    if (name !== state.previousScreen) deliveryProductId.refresh();
+  }
   if (name === "accounts") loadMembers();
   if (name !== state.previousScreen) window.scrollTo({ top: 0, behavior: "smooth" });
   state.previousScreen = name;
@@ -1934,21 +1969,21 @@ function updateArtworkReviewOverlay() {
 function openArtworkQuickExport() {
   const review = state.artworkReview;
   if (!review || $("review-export-confirm").disabled) return;
-  $("review-product-id").value = "";
-  $("review-export-message").textContent = "";
+  reviewProductId.refresh();
+  setMessage("review-export-message", "");
   $("review-export-submit").disabled = false;
   $("review-export-submit").textContent = "生成并下载";
   $("review-export-dialog").showModal();
-  window.setTimeout(() => $("review-product-id").focus(), 0);
+  $("review-product-id").focus({ preventScroll: true });
 }
 
 async function submitArtworkQuickExport(event) {
   event.preventDefault();
   const review = state.artworkReview;
-  const productId = $("review-product-id").value.trim();
-  if (!review || !productId || state.exporting || $("review-export-confirm").disabled) return;
+  if (!review || state.exporting || $("review-export-confirm").disabled) return;
 
   state.exporting = true;
+  $("review-product-id").disabled = true;
   $("review-export-submit").disabled = true;
   $("review-export-submit").textContent = "正在打包";
   $("review-export-message").textContent = "正在生成生产文件和 8 张商品图。";
@@ -1957,17 +1992,18 @@ async function submitArtworkQuickExport(event) {
 
   const scrollAnchor = state.artworkReviewScrollAnchor;
   const sourceScreen = state.selectedScreen;
-  let exportSucceeded = false;
+  let exportedProductId = "";
   try {
     const result = await api(`/api/artworks/${encodeURIComponent(review.artworkId)}/export`, {
       method: "POST",
-      body: JSON.stringify({ product_id: productId }),
+      body: JSON.stringify(reviewProductId.exportBody()),
     });
-    exportSucceeded = true;
+    exportedProductId = result.product_id;
     if (result.export) rememberExport(result.export);
     startZipDownload(result.download_url);
     $("review-export-dialog").close();
     $("artwork-review-dialog").close();
+    showToast(`交付包 ${exportedProductId}.zip 已生成，浏览器开始下载。`);
 
     if (sourceScreen === "artworks") {
       try {
@@ -1979,7 +2015,7 @@ async function submitArtworkQuickExport(event) {
         renderArtworks({ preserveScroll: false });
         await loadExports();
         restoreWorkScrollAnchor(scrollAnchor);
-        showToast(`导出成功，列表刷新失败。${error.message}`);
+        showToast(`已导出 ${exportedProductId}.zip，列表刷新失败。${error.message}`);
       }
     } else if (sourceScreen === "exports") {
       const loaded = await loadExports({ scrollAnchor });
@@ -1991,7 +2027,7 @@ async function submitArtworkQuickExport(event) {
       restoreWorkScrollAnchor(scrollAnchor);
     }
   } catch (error) {
-    if (!exportSucceeded) {
+    if (!exportedProductId) {
       $("review-export-message").textContent = error.message;
       $("review-export-message").className = "form-message error";
     } else {
@@ -2004,11 +2040,12 @@ async function submitArtworkQuickExport(event) {
         renderExports({ preserveScroll: false });
       }
       restoreWorkScrollAnchor(scrollAnchor);
-      showToast(`导出成功，列表更新失败。${error.message}`);
+      showToast(`已导出 ${exportedProductId}.zip，列表更新失败。${error.message}`);
     }
   } finally {
-    if (exportSucceeded) state.artworkReviewScrollAnchor = null;
+    if (exportedProductId) state.artworkReviewScrollAnchor = null;
     state.exporting = false;
+    $("review-product-id").disabled = false;
     $("review-export-submit").disabled = false;
     $("review-export-submit").textContent = "生成并下载";
     updateArtworkReviewStatus();
@@ -2079,32 +2116,37 @@ function updateDeliveryAvailability() {
 async function exportArtwork() {
   if (state.exporting) return;
   const artworkId = $("delivery-artwork").value;
-  const productId = $("product-id").value.trim();
-  if (!artworkId || !productId) {
-    setMessage("delivery-message", "请选择作品并填写商品 ID。", "error");
+  if (!artworkId) {
+    setMessage("delivery-message", "请选择作品。", "error");
     return;
   }
   const artwork = state.artworks.find((item) => item.artwork_id === artworkId);
   if (compositionBlocksDelivery(artwork)) return;
   const button = $("export-button");
   state.exporting = true;
+  $("product-id").disabled = true;
   updateDeliveryAvailability();
   button.textContent = "正在准备交付文件…";
   setMessage("delivery-message", "正在检查场景预览并打包文件…");
   try {
-    const result = await api(`/api/artworks/${artworkId}/export`, { method: "POST", body: JSON.stringify({ product_id: productId }) });
+    const result = await api(`/api/artworks/${encodeURIComponent(artworkId)}/export`, {
+      method: "POST",
+      body: JSON.stringify(deliveryProductId.exportBody()),
+    });
+    deliveryProductId.refresh();
     if (result.export) {
       rememberExport(result.export);
     } else {
       await loadExports();
     }
     startZipDownload(result.download_url);
-    await loadArtworks();
     setMessage("delivery-message", `交付包 ${result.product_id}.zip 已生成，浏览器开始下载。`, "success");
+    await loadArtworks().catch((error) => showToast(`已导出 ${result.product_id}.zip，列表刷新失败。${error.message}`));
   } catch (error) {
     setMessage("delivery-message", error.message, "error");
   } finally {
     state.exporting = false;
+    $("product-id").disabled = false;
     updateDeliveryAvailability();
     button.textContent = "打包并下载";
   }
