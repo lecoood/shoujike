@@ -1126,6 +1126,9 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                     self.assertEqual(print_image.size, (1618, 3289))
                     self.assertEqual(print_image.info["dpi"], (500, 500))
                     self.assertEqual(print_image.getpixel((809, 1644))[:3], (0, 0, 128))
+                    for fraction in (0.40, 0.90):
+                        y = round(print_image.height * fraction)
+                        self.assertEqual(print_image.getpixel((809, y))[:3], (0, 0, 128))
 
             description = "保留颜色，移除文字"
             reused = self.request("POST", "/api/generations", json={
