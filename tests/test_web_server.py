@@ -32,9 +32,11 @@ REFERENCE_PROMPT_REQUIREMENTS = (
     "若参考图包含实物展示，只取其中的印花内容，忽略承载物与环境",
     "若参考图为平面图案，保留主体并按原风格延展背景，不添加承载物",
     "构图画布 1132 × 2264 px（1:2）",
-    "顶部40%只放背景与非关键装饰",
-    "主体完整位于紫色打印区和黄色安全框",
-    "整体宽≤60%、高≤31%、横向20%–80%、纵向40%–90%",
+    "顶部40%仅放背景纹理，不得出现标题、文字、标志或主体细节",
+    "主图、标题、副标题、标志、口号和关联装饰视为一组",
+    "完整置于紫色打印区和黄色安全框内",
+    "完整落在横向20%–80%、纵向40%–90%",
+    "整组宽≤60%、高≤31%，放不下时整体缩小并下移",
     "同一主体默认只保留一个最大版本，用户明确要求多个主体时遵从",
     "背景色彩与质感和主体协调，连续铺满四边，不留大片空白",
     "紫色打印区与黄色安全框仅作隐形定位",
@@ -1131,6 +1133,10 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                         self.assertEqual(print_image.getpixel((809, y))[:3], (0, 0, 128))
 
             description = "保留颜色，移除文字"
+            reuse_preview = self.request(
+                "POST", "/api/prompt-preview", json={**fields, "prompt": description, "reference": True},
+            )
+            self.assertEqual(reuse_preview.status_code, 200, reuse_preview.text)
             reused = self.request("POST", "/api/generations", json={
                 **fields, "prompt": description, "reference_artwork_id": artwork_id,
             })
@@ -1139,6 +1145,9 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertEqual(reused_job["status"], "succeeded", reused_job)
             self.assertEqual(generate.call_count, 2)
             self.assertIn(description, generate.call_args.args[4])
+            self.assertEqual(generate.call_args.args[4], reuse_preview.json()["prompt"])
+            for requirement in REFERENCE_PROMPT_REQUIREMENTS:
+                self.assertIn(requirement, generate.call_args.args[4])
             self.assertEqual(generate.call_args.kwargs["reference_image"], sent_image)
             segment.assert_not_called()
 
