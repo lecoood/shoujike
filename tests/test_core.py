@@ -50,15 +50,15 @@ class PrintWorkflowTests(unittest.TestCase):
             "若参考图为平面图案，保留主体并按原风格延展背景",
             "顶部40%仅放背景纹理，不得出现标题、文字、标志或主体细节",
             "主图、标题、副标题、标志、口号和关联装饰视为一组",
-            "完整置于紫色打印区和黄色安全框内",
             "完整落在横向20%–80%、纵向40%–90%",
             "整组宽≤60%、高≤31%，放不下时整体缩小并下移",
             "横向20%–80%、纵向40%–90%",
             "背景色彩与质感和主体协调，连续铺满四边",
-            "紫色打印区与黄色安全框仅作隐形定位",
-            "不绘制色块、框线、辅助线、网格或标记",
+            "不绘制任何额外矩形框、边框线、裁切标记、测量线、网格或参考标记，只输出图案本身",
         ):
             self.assertIn(requirement, reference_prompt)
+        self.assertNotIn("紫色", reference_prompt)
+        self.assertNotIn("黄色", reference_prompt)
         for requirement in ("主体", "黄色安全线", "镜头", "背景"):
             self.assertIn(requirement, direct_prompt)
         self.assertLessEqual(len(reference_prompt), 600)
@@ -95,16 +95,16 @@ class PrintWorkflowTests(unittest.TestCase):
             "构图画布 1132 × 2264 px（1:2）",
             "顶部40%仅放背景纹理，不得出现标题、文字、标志或主体细节",
             "主图、标题、副标题、标志、口号和关联装饰视为一组",
-            "完整置于紫色打印区和黄色安全框内",
             "完整落在横向20%–80%、纵向40%–90%",
             "整组宽≤60%、高≤31%，放不下时整体缩小并下移",
             "同一主体默认只保留一个最大版本",
             "背景色彩与质感和主体协调，连续铺满四边",
-            "紫色打印区与黄色安全框仅作隐形定位",
-            "不绘制色块、框线、辅助线、网格或标记",
+            "不绘制任何额外矩形框、边框线、裁切标记、测量线、网格或参考标记，只输出图案本身",
             "绘画方式：平面插画",
         ):
             self.assertIn(requirement, prompt)
+        self.assertNotIn("紫色", prompt)
+        self.assertNotIn("黄色", prompt)
         self.assertNotIn("摄像头", prompt)
         self.assertNotIn("镜头孔", prompt)
         self.assertNotIn("手机壳", prompt)

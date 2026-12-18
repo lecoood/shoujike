@@ -34,13 +34,12 @@ REFERENCE_PROMPT_REQUIREMENTS = (
     "构图画布 1132 × 2264 px（1:2）",
     "顶部40%仅放背景纹理，不得出现标题、文字、标志或主体细节",
     "主图、标题、副标题、标志、口号和关联装饰视为一组",
-    "完整置于紫色打印区和黄色安全框内",
+    "完整置于指定构图安全范围内",
     "完整落在横向20%–80%、纵向40%–90%",
     "整组宽≤60%、高≤31%，放不下时整体缩小并下移",
     "同一主体默认只保留一个最大版本，用户明确要求多个主体时遵从",
     "背景色彩与质感和主体协调，连续铺满四边，不留大片空白",
-    "紫色打印区与黄色安全框仅作隐形定位",
-    "不绘制色块、框线、辅助线、网格或标记",
+    "不绘制任何额外矩形框、边框线、裁切标记、测量线、网格或参考标记，只输出图案本身",
 )
 
 
@@ -1064,6 +1063,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertIn("参考图", prompt)
         for requirement in REFERENCE_PROMPT_REQUIREMENTS:
             self.assertIn(requirement, prompt)
+        self.assertNotIn("紫色", prompt)
+        self.assertNotIn("黄色", prompt)
         self.assertLessEqual(len(prompt), 600)
 
         # TIFF also exercises the shared server-side decoder and PNG normalization.
@@ -1148,6 +1149,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
             self.assertEqual(generate.call_args.args[4], reuse_preview.json()["prompt"])
             for requirement in REFERENCE_PROMPT_REQUIREMENTS:
                 self.assertIn(requirement, generate.call_args.args[4])
+            self.assertNotIn("紫色", generate.call_args.args[4])
+            self.assertNotIn("黄色", generate.call_args.args[4])
             self.assertEqual(generate.call_args.kwargs["reference_image"], sent_image)
             segment.assert_not_called()
 
@@ -1169,6 +1172,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         prompt = preview.json()["prompt"]
         for requirement in REFERENCE_PROMPT_REQUIREMENTS:
             self.assertIn(requirement, prompt)
+        self.assertNotIn("紫色", prompt)
+        self.assertNotIn("黄色", prompt)
         self.assertNotIn("摄像头", prompt)
         self.assertNotIn("镜头孔", prompt)
         self.assertNotIn("禁止出现手机", prompt)
