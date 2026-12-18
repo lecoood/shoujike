@@ -37,6 +37,8 @@ REFERENCE_PROMPT_REQUIREMENTS = (
     "整体宽≤60%、高≤31%、横向20%–80%、纵向40%–90%",
     "同一主体默认只保留一个最大版本，用户明确要求多个主体时遵从",
     "背景色彩与质感和主体协调，连续铺满四边，不留大片空白",
+    "紫色打印区与黄色安全框仅作隐形定位",
+    "不绘制色块、框线、辅助线、网格或标记",
 )
 
 
@@ -183,6 +185,8 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertIn("设置 → 下载内容", page.text)
         self.assertIn("下载前询问每个文件的保存位置", page.text)
         self.assertIn("无法读取或更改 Chrome 的下载目录", page.text)
+        self.assertIn('id="show-template"', page.text)
+        self.assertIn("参考线仅供屏幕校对，不进入生图图案或导出文件", page.text)
         self.assertIn("用原图直接合成", page.text)
         self.assertIn("顶部 40%", page.text)
         self.assertIn("底部 10%", page.text)
@@ -1121,6 +1125,7 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
                 with Image.open(io.BytesIO(archive.read("REFERENCE-001/REFERENCE-001_print.tif"))) as print_image:
                     self.assertEqual(print_image.size, (1618, 3289))
                     self.assertEqual(print_image.info["dpi"], (500, 500))
+                    self.assertEqual(print_image.getpixel((809, 1644))[:3], (0, 0, 128))
 
             description = "保留颜色，移除文字"
             reused = self.request("POST", "/api/generations", json={

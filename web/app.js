@@ -38,7 +38,7 @@ const unsupportedDirectModelMessage = "此模型暂不支持接近 1:2 的直接
 const unsupportedReferenceModelMessage = "参考图生图需要 Seedream v5 Pro。";
 const referenceImageMaximumBytes = 20 * 1024 * 1024;
 const printAreaGuidance = $("print-area-guidance").textContent;
-const manualPrintAreaGuidance = "打开「显示打印区与参考线」，对照紫色打印区内的两条横向参考线检查主体。上方 40% 留作背景，主体底边靠近距底部 10% 的参考线。打印区和黄色内侧边界按厂家参考图估算。";
+const manualPrintAreaGuidance = "打开「显示打印区与参考线」，对照紫色打印区内的两条横向参考线检查主体。上方 40% 留作背景，主体底边靠近距底部 10% 的参考线。打印区和黄色内侧边界按厂家参考图估算。参考线仅供屏幕校对，不进入生图图案或导出文件。";
 const templateOverlayUrl = "/api/template/overlay.png?v=20261216.7";
 const transformFields = ["visible", "scale", "opacity", "rotation", "x-offset", "y-offset"];
 const providerCapacityMessage = "服务商并发名额暂满，系统会自动等待并重试。";

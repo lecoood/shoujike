@@ -48,10 +48,13 @@ CUSTOMER_IMAGE_BUDGET_RMB = 2.0
 AUTO_PALETTE_GUIDANCE = (
     "遵循指定颜色；未指定时按主体、风格和氛围自动配色，区分背景、主体与点缀，保持适合平面印花图稿的层次。"
 )
+PRINT_GUIDE_VISIBILITY_GUIDANCE = (
+    "紫色打印区与黄色安全框仅作隐形定位，不绘制色块、框线、辅助线、网格或标记。"
+)
 CAMERA_SAFE_COMPOSITION_GUIDANCE = (
-    "参考画布 1132 × 2264 px（1:2）。主体完整留在黄色安全框内，宽≤画布70%、高≤35%，中心位于画布高度60%–75%；"
-    "避开镜头孔、壳边和圆角。顶部35%仅放背景、纹理和非关键装饰。背景铺满边缘，不裁主体。"
-    "即使指定大特写或上方构图，仍须遵守主体尺寸和黄色安全框。"
+    "参考画布 1132 × 2264 px（1:2）。主体完整位于紫色打印区和黄色安全框内，宽≤画布70%、高≤35%，中心在高度60%–75%。"
+    "顶部35%仅放背景与非关键装饰，避开镜头、壳边和圆角；背景铺满四边，不裁主体。大特写或上方构图也须遵守上述限制。"
+    f"{PRINT_GUIDE_VISIBILITY_GUIDANCE}"
 )
 DIRECT_COMPOSITION_GUIDANCE = (
     f"按 {COMPOSITION_WIDTH} × {COMPOSITION_HEIGHT} px、比例 1:2 构图。"
@@ -63,6 +66,7 @@ DIRECT_COMPOSITION_GUIDANCE = (
     "赛车的车头、车尾、全部车轮、必留标志和文字都算入这一组。空间不足时画小整组。"
     f"顶部 {DIRECT_CAMERA_FRACTION:.0%} 仅放背景、纹理和非关键装饰。"
     "背景自然连续铺满四边。只画平面印花，不画参考线、遮罩颜色、手机壳或镜头。"
+    f"{PRINT_GUIDE_VISIBILITY_GUIDANCE}"
     "上述限制优先于大特写、主体靠上、标志放顶部或其他会导致越界的描述。"
 )
 REFERENCE_IMAGE_GUIDANCE = (
@@ -75,6 +79,7 @@ REFERENCE_IMAGE_GUIDANCE = (
     "整体宽≤60%、高≤31%、横向20%–80%、纵向40%–90%；关联元素整组纳入，空间不足时整体缩小。"
     "同一主体默认只保留一个最大版本，用户明确要求多个主体时遵从。"
     "背景色彩与质感和主体协调，连续铺满四边，不留大片空白。"
+    f"{PRINT_GUIDE_VISIBILITY_GUIDANCE}"
 )
 
 SCENE_NAMES = [

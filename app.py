@@ -479,7 +479,7 @@ class MainWindow(QMainWindow):
         self.canvas_info.setObjectName("muted")
         header.addWidget(self.canvas_info)
         self.overlay_checkbox = QCheckBox("显示打印区与参考线")
-        self.overlay_checkbox.setToolTip("紫色打印区与顶部安全线基于厂家参考图估算，仅用于校对，不会进入生产文件。")
+        self.overlay_checkbox.setToolTip("紫色打印区与顶部安全线基于厂家参考图估算，仅供屏幕校对，不进入生图图案或导出文件。")
         self.overlay_checkbox.toggled.connect(self.refresh_canvas)
         header.addWidget(self.overlay_checkbox)
         layout.addLayout(header)

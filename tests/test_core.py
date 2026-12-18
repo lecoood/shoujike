@@ -51,6 +51,8 @@ class PrintWorkflowTests(unittest.TestCase):
             "顶部40%只放背景与非关键装饰",
             "横向20%–80%、纵向40%–90%",
             "背景色彩与质感和主体协调，连续铺满四边",
+            "紫色打印区与黄色安全框仅作隐形定位",
+            "不绘制色块、框线、辅助线、网格或标记",
         ):
             self.assertIn(requirement, reference_prompt)
         for requirement in ("主体", "黄色安全线", "镜头", "背景"):
@@ -92,6 +94,8 @@ class PrintWorkflowTests(unittest.TestCase):
             "顶部40%只放背景与非关键装饰",
             "同一主体默认只保留一个最大版本",
             "背景色彩与质感和主体协调，连续铺满四边",
+            "紫色打印区与黄色安全框仅作隐形定位",
+            "不绘制色块、框线、辅助线、网格或标记",
             "绘画方式：平面插画",
         ):
             self.assertIn(requirement, prompt)
@@ -145,20 +149,22 @@ class PrintWorkflowTests(unittest.TestCase):
         default_prompt = app.build_image_prompt("一只白色猫咪", "平面插画", "满版")
         self.assertIn("1132 × 2264 px", default_prompt)
         self.assertIn("比例 1:2", default_prompt)
-        self.assertIn("主体完整留在黄色安全框内", default_prompt)
-        self.assertIn("避开镜头孔、壳边和圆角", default_prompt)
+        self.assertIn("主体完整位于紫色打印区和黄色安全框内", default_prompt)
+        self.assertIn("避开镜头、壳边和圆角", default_prompt)
         self.assertIn("宽≤画布70%、高≤35%", default_prompt)
-        self.assertIn("中心位于画布高度60%–75%", default_prompt)
-        self.assertIn("顶部35%仅放背景、纹理和非关键装饰", default_prompt)
-        self.assertIn("背景铺满边缘，不裁主体", default_prompt)
-        self.assertIn("即使指定大特写或上方构图", default_prompt)
+        self.assertIn("中心在高度60%–75%", default_prompt)
+        self.assertIn("顶部35%仅放背景与非关键装饰", default_prompt)
+        self.assertIn("背景铺满四边，不裁主体", default_prompt)
+        self.assertIn("紫色打印区与黄色安全框仅作隐形定位", default_prompt)
+        self.assertIn("不绘制色块、框线、辅助线、网格或标记", default_prompt)
+        self.assertIn("大特写或上方构图也须遵守上述限制", default_prompt)
 
         long_prompt = app.build_image_prompt("风" * 150, "平面插画", "满版", "seedream-image-v5.0-pro")
         self.assertLessEqual(len(long_prompt), 600)
 
         explicit_prompt = app.build_image_prompt("主体明确放在画面上方", "平面插画", "局部构图")
         self.assertTrue(explicit_prompt.startswith("主体明确放在画面上方\n"))
-        self.assertIn("即使指定大特写或上方构图", explicit_prompt)
+        self.assertIn("大特写或上方构图也须遵守上述限制", explicit_prompt)
 
     def test_direct_prompt_preserves_design_description_and_protects_related_subjects(self):
         text = "圣诞老人、完整驯鹿、雪橇和礼物，背景是冬夜街景"
@@ -167,6 +173,7 @@ class PrintWorkflowTests(unittest.TestCase):
         for requirement in (
             "1132 × 2264 px", "比例 1:2", "顶部 40%", "底部 10%",
             "所有关联物体的完整轮廓", "紫色打印区域内", "黄色安全线", "背景自然连续铺满四边",
+            "紫色打印区与黄色安全框仅作隐形定位", "不绘制色块、框线、辅助线、网格或标记",
         ):
             self.assertIn(requirement, prompt)
         self.assertLessEqual(len(prompt), 600)
