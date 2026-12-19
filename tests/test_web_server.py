@@ -707,6 +707,31 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertEqual(artwork.model, "local-opencv")
         self.assertTrue((web_server._artwork_folder(artwork.artwork_id) / "case_source" / "original.png").is_file())
 
+    def test_case_extraction_source_requires_matching_account_owner(self):
+        intake_id = "private-case-extraction"
+        owner = {"id": "case-owner", "role": "member"}
+        owner_token = web_server.ACCOUNT.set(owner)
+        try:
+            folder = web_server._case_extraction_folder(intake_id)
+            folder.mkdir(parents=True)
+            web_server.save_json(folder / "processing.json", {"intake_id": intake_id, "account_id": owner["id"]})
+            source = folder / "original_normalized.png"
+            Image.new("RGB", (24, 48), "red").save(source)
+            account_store = Mock()
+            account_store.job.side_effect = lambda account_id, _job_id: (
+                {"job_id": "case-job"} if account_id == owner["id"] else (_ for _ in ()).throw(web_server.HTTPException(404))
+            )
+            with patch.object(web_server, "accounts", return_value=account_store):
+                self.assertEqual(web_server._require_case_extraction_owner(intake_id), folder)
+
+            web_server.ACCOUNT.set({"id": "another-member", "role": "member"})
+            with patch.object(web_server, "accounts", return_value=account_store):
+                with self.assertRaises(web_server.HTTPException) as caught:
+                    web_server._require_case_extraction_owner(intake_id)
+            self.assertEqual(caught.exception.status_code, 404)
+        finally:
+            web_server.ACCOUNT.reset(owner_token)
+
     def test_case_extraction_manual_corner_retry_is_available_after_detection_failure(self):
         image_buffer = io.BytesIO()
         Image.new("RGB", (120, 180), (90, 90, 90)).save(image_buffer, format="PNG")

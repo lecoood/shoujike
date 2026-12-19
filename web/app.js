@@ -2388,7 +2388,11 @@ $("case-extraction-source").addEventListener("pointermove", (event) => {
   const y = Math.max(0, Math.min(size[1], (event.clientY - rect.top) / rect.height * size[1]));
   state.caseExtraction.corners[index] = [Math.round(x), Math.round(y)];
   $("case-extraction-corners").value = state.caseExtraction.corners.map((point) => point.join(",")).join(";");
-  renderCaseExtraction(state.caseExtraction);
+  container.querySelectorAll("[data-case-corner]").forEach((cornerHandle) => {
+    const point = state.caseExtraction.corners[Number(cornerHandle.dataset.caseCorner)];
+    cornerHandle.style.left = `${point[0] / size[0] * 100}%`;
+    cornerHandle.style.top = `${point[1] / size[1] * 100}%`;
+  });
 });
 $("case-extraction-source").addEventListener("pointerup", () => { state.caseExtractionDragCorner = null; });
 $("open-case-extraction-artwork").addEventListener("click", async () => {

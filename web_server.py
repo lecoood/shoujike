@@ -1586,10 +1586,25 @@ def _case_extraction_folder(intake_id: str) -> Path:
     return folder
 
 
+def _require_case_extraction_owner(intake_id: str) -> Path:
+    folder = _case_extraction_folder(intake_id)
+    state = load_json(folder / "processing.json", None)
+    current_account = ACCOUNT.get()["id"] if ACCOUNT.get() else "local"
+    if not isinstance(state, dict) or state.get("account_id", "local") != current_account:
+        raise HTTPException(status_code=404, detail="提取记录不存在。")
+    if current_account != "local" and state.get("job_id"):
+        try:
+            accounts().job(current_account, state["job_id"])
+        except HTTPException as exc:
+            raise HTTPException(status_code=404, detail="提取记录不存在。") from exc
+    return folder
+
+
 def _case_extraction_state(intake_id: str, job: dict[str, Any]) -> None:
     save_json(_case_extraction_folder(intake_id) / "processing.json", {
         "intake_id": intake_id,
         "job_id": job.get("job_id", ""),
+        "account_id": job.get("account_id", "local"),
         "job_type": "case_extraction",
         "source_type": "case_extraction",
         "original_name": job.get("original_name", ""),
@@ -1613,6 +1628,8 @@ def _case_extraction_update(job_id: str, **values: Any) -> dict[str, Any]:
             raise ValueError("提取任务状态已丢失。")
         job.update(values)
         snapshot = dict(job)
+        if ACCOUNT.get():
+            accounts().save_job(snapshot)
     _case_extraction_state(snapshot["intake_id"], snapshot)
     return snapshot
 
@@ -1694,11 +1711,17 @@ def _run_case_extraction_job(job_id: str, corners=None) -> None:
 
 
 def _queue_case_extraction(job: dict[str, Any], *, corners=None) -> None:
+    account = ACCOUNT.get()
     with JOBS_LOCK:
+        if account and not job.get("manual_retry"):
+            accounts().submit(account["id"], job, 0, _job_billing())
         JOBS[job["job_id"]] = job
     _case_extraction_state(job["intake_id"], job)
     context = copy_context()
-    GENERATION_EXECUTOR.submit(context.run, _run_case_extraction_job, job["job_id"], corners)
+    if account:
+        GENERATION_EXECUTOR.submit(context.run, _run_account_job, _run_case_extraction_job, job["job_id"], (corners,))
+    else:
+        GENERATION_EXECUTOR.submit(context.run, _run_case_extraction_job, job["job_id"], corners)
 
 
 def _customer_repair_prompt(description: str, attempt: int, validation: dict[str, Any] | None) -> str:
@@ -2387,6 +2410,7 @@ async def create_case_extraction(file: UploadFile = File(...)):
     normalized.save(folder / "original_normalized.png", format="PNG")
     job = {
         "job_id": job_id, "job_type": "case_extraction", "intake_id": intake_id,
+        "account_id": ACCOUNT.get()["id"] if ACCOUNT.get() else "local",
         "original_name": original_name, "status": "queued", "stage": "queued",
         "progress": 0, "message": "原图已保存，等待本地识别。", "corners": [],
         "confidence": 0.0, "diagnostics": {}, "artwork_id": "", "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -2398,10 +2422,18 @@ async def create_case_extraction(file: UploadFile = File(...)):
 @app.get("/api/case-extractions/{intake_id}")
 def get_case_extraction(intake_id: str):
     folder = _case_extraction_folder(intake_id)
+    account_id = ACCOUNT.get()["id"] if ACCOUNT.get() else "local"
     with JOBS_LOCK:
-        job = next((dict(item) for item in JOBS.values() if item.get("intake_id") == intake_id and item.get("job_type") == "case_extraction"), None)
+        job = next((dict(item) for item in JOBS.values() if item.get("intake_id") == intake_id and item.get("job_type") == "case_extraction" and item.get("account_id", "local") == account_id), None)
     if job is None:
         job = load_json(folder / "processing.json", None)
+    if isinstance(job, dict) and job.get("account_id", "local") != account_id:
+        job = None
+    if account_id != "local" and isinstance(job, dict) and job.get("job_id"):
+        try:
+            job = accounts().job(account_id, job["job_id"])
+        except HTTPException:
+            job = None
     if not isinstance(job, dict):
         raise HTTPException(status_code=404, detail="提取任务不存在。")
     return _public_case_extraction(job)
@@ -2417,12 +2449,18 @@ def retry_case_extraction(intake_id: str, body: dict[str, Any]):
         parsed = [[float(point[0]), float(point[1])] for point in corners]
     except (TypeError, ValueError, IndexError) as exc:
         raise HTTPException(status_code=400, detail="角点坐标格式无效。") from exc
+    account_id = ACCOUNT.get()["id"] if ACCOUNT.get() else "local"
     with JOBS_LOCK:
-        job = next((item for item in JOBS.values() if item.get("intake_id") == intake_id and item.get("job_type") == "case_extraction"), None)
+        job = next((item for item in JOBS.values() if item.get("intake_id") == intake_id and item.get("job_type") == "case_extraction" and item.get("account_id", "local") == account_id), None)
         if job is None:
             job = load_json(folder / "processing.json", None)
-        if not isinstance(job, dict) or not job.get("job_id"):
+        if not isinstance(job, dict) or not job.get("job_id") or job.get("account_id", "local") != account_id:
             raise HTTPException(status_code=404, detail="提取任务不存在。")
+        if account_id != "local":
+            try:
+                job = accounts().job(account_id, job["job_id"])
+            except HTTPException as exc:
+                raise HTTPException(status_code=404, detail="提取任务不存在。") from exc
         if job.get("status") not in {"needs_correction", "failed"}:
             raise HTTPException(status_code=409, detail="当前任务不能重新提交角点。")
         job.update({"status": "queued", "stage": "queued", "progress": 0, "message": "已收到校正角点，重新提取中。", "manual_retry": True, "corners": parsed, "diagnostics": {}, "completed_at": ""})
@@ -2434,7 +2472,8 @@ def retry_case_extraction(intake_id: str, body: dict[str, Any]):
 
 @app.get("/api/case-extractions/{intake_id}/source")
 def case_extraction_source(intake_id: str):
-    path = _case_extraction_folder(intake_id) / "original_normalized.png"
+    folder = _require_case_extraction_owner(intake_id)
+    path = folder / "original_normalized.png"
     if not path.is_file():
         raise HTTPException(status_code=404, detail="原始照片不存在。")
     return FileResponse(path, media_type="image/png")
@@ -2442,7 +2481,8 @@ def case_extraction_source(intake_id: str):
 
 @app.get("/api/case-extractions/{intake_id}/result")
 def case_extraction_result(intake_id: str):
-    path = _case_extraction_folder(intake_id) / "extracted.png"
+    folder = _require_case_extraction_owner(intake_id)
+    path = folder / "extracted.png"
     if not path.is_file():
         raise HTTPException(status_code=404, detail="提取结果尚未生成。")
     return FileResponse(path, media_type="image/png")
