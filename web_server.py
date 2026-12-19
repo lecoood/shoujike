@@ -74,6 +74,8 @@ from workbench_core import (
     RENDERER_VERSION,
     build_image_prompt,
     build_template_overlay,
+    detect_case_surface,
+    extract_case_print,
     check_direct_artwork_format,
     compose_customer_subject,
     ensure_scenes,
@@ -1574,6 +1576,131 @@ def _create_customer_artwork(
     return artwork
 
 
+def _case_extraction_folder(intake_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", intake_id):
+        raise HTTPException(status_code=400, detail="提取编号格式无效。")
+    root = _scoped(PROJECT_DIR).resolve()
+    folder = (root / f"case_extraction_{intake_id}").resolve()
+    if folder.parent != root:
+        raise HTTPException(status_code=400, detail="提取路径无效。")
+    return folder
+
+
+def _case_extraction_state(intake_id: str, job: dict[str, Any]) -> None:
+    save_json(_case_extraction_folder(intake_id) / "processing.json", {
+        "intake_id": intake_id,
+        "job_id": job.get("job_id", ""),
+        "job_type": "case_extraction",
+        "source_type": "case_extraction",
+        "original_name": job.get("original_name", ""),
+        "status": job.get("status", ""),
+        "stage": job.get("stage", ""),
+        "progress": job.get("progress", 0),
+        "message": job.get("message", ""),
+        "corners": job.get("corners", []),
+        "confidence": job.get("confidence", 0),
+        "diagnostics": job.get("diagnostics", {}),
+        "artwork_id": job.get("artwork_id", ""),
+        "created_at": job.get("created_at", ""),
+        "completed_at": job.get("completed_at", ""),
+    })
+
+
+def _case_extraction_update(job_id: str, **values: Any) -> dict[str, Any]:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            raise ValueError("提取任务状态已丢失。")
+        job.update(values)
+        snapshot = dict(job)
+    _case_extraction_state(snapshot["intake_id"], snapshot)
+    return snapshot
+
+
+def _create_case_extraction_artwork(job: dict[str, Any], extracted: Image.Image, corners, confidence: float) -> Artwork:
+    artwork_id = uuid.uuid4().hex
+    folder = _artwork_folder(artwork_id, create=True)
+    image_path = folder / "artwork.png"
+    extracted.convert("RGBA").save(image_path, format="PNG")
+    source_folder = folder / "case_source"
+    source_folder.mkdir(parents=True, exist_ok=True)
+    intake_folder = _case_extraction_folder(job["intake_id"])
+    source_path = intake_folder / "original_upload"
+    extension = Path(job.get("original_name", "")).suffix.lower()
+    if extension not in {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}:
+        extension = ".img"
+    shutil.copyfile(source_path, source_folder / f"original{extension}")
+    save_json(source_folder / "processing.json", {
+        "intake_id": job["intake_id"],
+        "original_name": job.get("original_name", ""),
+        "corners": [[round(float(x), 3), round(float(y), 3)] for x, y in corners],
+        "confidence": float(confidence),
+        "method": "local-perspective-opencv",
+        "camera_hole_repair": "opencv-inpaint",
+    })
+    artwork = Artwork(
+        artwork_id=artwork_id,
+        title=(Path(job.get("original_name", "")).stem or "手机壳印花提取")[:36],
+        prompt="手机壳印花本地提取与透视校正",
+        profile_id="local-case-extraction",
+        model="local-opencv",
+        template="UV Apple iPhone 17 Pro Max · 天眼阶梯",
+        style="手机壳印花提取",
+        palette=[],
+        placement="满版",
+        created_at=datetime.now().isoformat(timespec="seconds"),
+        image_path=str(image_path),
+        source_type="case_extraction",
+        validation_status="passed",
+        customer_intake_id=job["intake_id"],
+        render_mode="direct",
+        composition_check=check_direct_artwork_format(extracted),
+        reference_name=job.get("original_name", ""),
+    )
+    _save_artwork(artwork)
+    _case_extraction_update(job["job_id"], artwork_id=artwork_id)
+    return artwork
+
+
+def _run_case_extraction_job(job_id: str, corners=None) -> None:
+    with JOBS_LOCK:
+        initial = dict(JOBS.get(job_id) or {})
+    if not initial:
+        return
+    folder = _case_extraction_folder(initial["intake_id"])
+    try:
+        _case_extraction_update(job_id, status="running", stage="detecting", progress=8, message="正在识别手机壳印花区域。")
+        with Image.open(folder / "original_normalized.png") as source_image:
+            source = ImageOps.exif_transpose(source_image).convert("RGBA")
+        detected, confidence = detect_case_surface(source, corners)
+        normalized_corners = [[round(float(x), 3), round(float(y), 3)] for x, y in detected]
+        _case_extraction_update(job_id, corners=normalized_corners, confidence=float(confidence), stage="extracting", progress=35, message="正在透视校正并修复镜头孔与遮挡区域。")
+        extracted = extract_case_print(source, detected, (COMPOSITION_WIDTH, COMPOSITION_HEIGHT))
+        extracted.save(folder / "extracted.png", format="PNG")
+        artwork = _create_case_extraction_artwork({**initial, "corners": normalized_corners}, extracted, detected, confidence)
+        _case_extraction_update(job_id, status="running", stage="rendering_previews", progress=70, artwork_id=artwork.artwork_id, message="印花已提取，正在生成 8 张商品场景预览。")
+        preview_errors = []
+        for index in range(1, 9):
+            try:
+                _render_artwork_scene(artwork, index)
+            except Exception as exc:
+                preview_errors.append({"index": index, "message": str(exc)})
+        _case_extraction_update(job_id, status="succeeded", stage="complete", progress=100, artwork_id=artwork.artwork_id, preview_errors=preview_errors, message="手机壳印花提取完成，作品已加入作品列表。" if not preview_errors else "印花已提取，但部分场景预览失败。", completed_at=datetime.now().isoformat(timespec="seconds"))
+    except Exception as exc:
+        if corners is None and not initial.get("manual_retry"):
+            _case_extraction_update(job_id, status="needs_correction", stage="needs_correction", progress=100, message=f"自动识别失败，请调整四角后重新提取。{str(exc)[:500]}", diagnostics={"error": str(exc)[:800]}, completed_at=datetime.now().isoformat(timespec="seconds"))
+        else:
+            _case_extraction_update(job_id, status="failed", stage="failed", progress=100, message=str(exc)[:800], diagnostics={"error": str(exc)[:800]}, completed_at=datetime.now().isoformat(timespec="seconds"))
+
+
+def _queue_case_extraction(job: dict[str, Any], *, corners=None) -> None:
+    with JOBS_LOCK:
+        JOBS[job["job_id"]] = job
+    _case_extraction_state(job["intake_id"], job)
+    context = copy_context()
+    GENERATION_EXECUTOR.submit(context.run, _run_case_extraction_job, job["job_id"], corners)
+
+
 def _customer_repair_prompt(description: str, attempt: int, validation: dict[str, Any] | None) -> str:
     prompt = (
         "Edit the supplied phone-case artwork canvas. Preserve the customer's main subject identity and recognizable details. "
@@ -2210,6 +2337,115 @@ def get_customer_image_processing(intake_id: str):
         if job["status"] in {"cancelled", "failed"} and data["status"] in {"queued", "running"}:
             data.update(status=job["status"], stage=job["stage"], message=job["message"])
     return data
+
+
+def _public_case_extraction(job: dict[str, Any]) -> dict[str, Any]:
+    intake_id = str(job.get("intake_id", ""))
+    folder = _case_extraction_folder(intake_id)
+    value = dict(job)
+    value["job_id"] = str(job.get("job_id", ""))
+    value["source_url"] = f"/api/case-extractions/{intake_id}/source"
+    try:
+        with Image.open(folder / "original_normalized.png") as source:
+            value["source_size"] = [source.width, source.height]
+    except OSError:
+        value["source_size"] = []
+    if value.get("artwork_id"):
+        value["result_url"] = f"/api/artworks/{value['artwork_id']}/image"
+    elif (folder / "extracted.png").is_file():
+        value["result_url"] = f"/api/case-extractions/{intake_id}/result"
+    return value
+
+
+@app.post("/api/case-extractions")
+async def create_case_extraction(file: UploadFile = File(...)):
+    contents = await file.read(CUSTOMER_IMAGE_MAX_BYTES + 1)
+    await file.close()
+    if len(contents) > CUSTOMER_IMAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="手机壳照片超过 20 MB 限制。")
+    try:
+        with Image.open(io.BytesIO(contents)) as probe:
+            image_format = (probe.format or "").upper()
+            width, height = probe.size
+            if image_format not in CUSTOMER_IMAGE_FORMATS:
+                raise HTTPException(status_code=415, detail="只支持 JPEG、PNG、WebP 或 TIFF 图片。")
+            if width < 64 or height < 64 or width * height > CUSTOMER_IMAGE_MAX_PIXELS:
+                raise HTTPException(status_code=413, detail="图片至少为 64 × 64，且不得超过 3000 万像素。")
+            probe.verify()
+        with Image.open(io.BytesIO(contents)) as source:
+            normalized = _normalize_customer_image(source)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取手机壳照片：{exc}") from exc
+    intake_id = uuid.uuid4().hex
+    job_id = uuid.uuid4().hex
+    original_name = Path(file.filename or "case-extraction.png").name[:180]
+    folder = _case_extraction_folder(intake_id)
+    folder.mkdir(parents=True, exist_ok=False)
+    (folder / "original_upload").write_bytes(contents)
+    normalized.save(folder / "original_normalized.png", format="PNG")
+    job = {
+        "job_id": job_id, "job_type": "case_extraction", "intake_id": intake_id,
+        "original_name": original_name, "status": "queued", "stage": "queued",
+        "progress": 0, "message": "原图已保存，等待本地识别。", "corners": [],
+        "confidence": 0.0, "diagnostics": {}, "artwork_id": "", "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    _queue_case_extraction(job)
+    return _public_case_extraction(job)
+
+
+@app.get("/api/case-extractions/{intake_id}")
+def get_case_extraction(intake_id: str):
+    folder = _case_extraction_folder(intake_id)
+    with JOBS_LOCK:
+        job = next((dict(item) for item in JOBS.values() if item.get("intake_id") == intake_id and item.get("job_type") == "case_extraction"), None)
+    if job is None:
+        job = load_json(folder / "processing.json", None)
+    if not isinstance(job, dict):
+        raise HTTPException(status_code=404, detail="提取任务不存在。")
+    return _public_case_extraction(job)
+
+
+@app.put("/api/case-extractions/{intake_id}/corners")
+def retry_case_extraction(intake_id: str, body: dict[str, Any]):
+    folder = _case_extraction_folder(intake_id)
+    corners = body.get("corners")
+    if not isinstance(corners, list) or len(corners) != 4:
+        raise HTTPException(status_code=400, detail="需要提供四个角点。")
+    try:
+        parsed = [[float(point[0]), float(point[1])] for point in corners]
+    except (TypeError, ValueError, IndexError) as exc:
+        raise HTTPException(status_code=400, detail="角点坐标格式无效。") from exc
+    with JOBS_LOCK:
+        job = next((item for item in JOBS.values() if item.get("intake_id") == intake_id and item.get("job_type") == "case_extraction"), None)
+        if job is None:
+            job = load_json(folder / "processing.json", None)
+        if not isinstance(job, dict) or not job.get("job_id"):
+            raise HTTPException(status_code=404, detail="提取任务不存在。")
+        if job.get("status") not in {"needs_correction", "failed"}:
+            raise HTTPException(status_code=409, detail="当前任务不能重新提交角点。")
+        job.update({"status": "queued", "stage": "queued", "progress": 0, "message": "已收到校正角点，重新提取中。", "manual_retry": True, "corners": parsed, "diagnostics": {}, "completed_at": ""})
+        JOBS[job["job_id"]] = job
+    _case_extraction_state(intake_id, job)
+    _queue_case_extraction(job, corners=parsed)
+    return _public_case_extraction(job)
+
+
+@app.get("/api/case-extractions/{intake_id}/source")
+def case_extraction_source(intake_id: str):
+    path = _case_extraction_folder(intake_id) / "original_normalized.png"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="原始照片不存在。")
+    return FileResponse(path, media_type="image/png")
+
+
+@app.get("/api/case-extractions/{intake_id}/result")
+def case_extraction_result(intake_id: str):
+    path = _case_extraction_folder(intake_id) / "extracted.png"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="提取结果尚未生成。")
+    return FileResponse(path, media_type="image/png")
 
 
 @app.get("/api/templates")

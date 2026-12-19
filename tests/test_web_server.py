@@ -679,6 +679,97 @@ class BrowserWorkbenchApiTests(unittest.TestCase):
         self.assertTrue((intake_folder / "original_upload").is_file())
         self.assertEqual(web_server._all_artworks(), [])
 
+    def test_case_extraction_is_local_and_creates_artwork_with_original_preserved(self):
+        image_buffer = io.BytesIO()
+        source = Image.new("RGB", (240, 360), (30, 30, 30))
+        ImageDraw.Draw(source).rectangle((35, 20, 205, 340), outline=(230, 230, 230), width=8, fill=(180, 120, 80))
+        source.save(image_buffer, format="PNG")
+        with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+            response = self.request(
+                "POST", "/api/case-extractions",
+                files={"file": ("case.png", image_buffer.getvalue(), "image/png")},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        task = response.json()
+        self.assertEqual(task["job_type"], "case_extraction")
+        intake = task["intake_id"]
+        folder = web_server.PROJECT_DIR / f"case_extraction_{intake}"
+        self.assertTrue((folder / "original_upload").is_file())
+        self.assertTrue((folder / "original_normalized.png").is_file())
+        with patch.object(web_server, "detect_case_surface", return_value=(((35, 20), (205, 20), (205, 340), (35, 340)), 0.95)), \
+             patch.object(web_server, "extract_case_print", return_value=Image.new("RGBA", (1132, 2264), (160, 100, 70, 255))), \
+             patch.object(web_server, "_render_artwork_scene"):
+            web_server._run_case_extraction_job(task["job_id"])
+        result = self.request("GET", f"/api/case-extractions/{intake}").json()
+        self.assertEqual(result["status"], "succeeded")
+        artwork = web_server._load_artwork(result["artwork_id"])
+        self.assertEqual(artwork.source_type, "case_extraction")
+        self.assertEqual(artwork.model, "local-opencv")
+        self.assertTrue((web_server._artwork_folder(artwork.artwork_id) / "case_source" / "original.png").is_file())
+
+    def test_case_extraction_manual_corner_retry_is_available_after_detection_failure(self):
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (120, 180), (90, 90, 90)).save(image_buffer, format="PNG")
+        with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+            response = self.request("POST", "/api/case-extractions", files={"file": ("case.png", image_buffer.getvalue(), "image/png")})
+        task = response.json()
+        with web_server.JOBS_LOCK:
+            web_server.JOBS[task["job_id"]]["status"] = "needs_correction"
+            web_server.JOBS[task["job_id"]]["stage"] = "needs_correction"
+        with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+            response = self.request("PUT", f"/api/case-extractions/{task['intake_id']}/corners", json={
+                "corners": [[10, 10], [110, 10], [110, 170], [10, 170]],
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "queued")
+        with web_server.JOBS_LOCK:
+            self.assertEqual(web_server.JOBS[task["job_id"]]["corners"], [[10.0, 10.0], [110.0, 10.0], [110.0, 170.0], [10.0, 170.0]])
+
+    def test_case_extraction_is_local_and_creates_artwork_with_previews(self):
+        source = Image.new("RGB", (600, 1000), "white")
+        buffer = io.BytesIO()
+        source.save(buffer, format="PNG")
+        corners = ((120.0, 80.0), (470.0, 120.0), (440.0, 920.0), (140.0, 900.0))
+        extracted = Image.new("RGBA", (web_server.COMPOSITION_WIDTH, web_server.COMPOSITION_HEIGHT), (20, 80, 160, 255))
+        with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+            response = self.request("POST", "/api/case-extractions", files={"file": ("case.png", buffer.getvalue(), "image/png")})
+        self.assertEqual(response.status_code, 200, response.text)
+        receipt = response.json()
+        with patch.object(web_server, "detect_case_surface", return_value=(corners, 0.91)), \
+             patch.object(web_server, "extract_case_print", return_value=extracted), \
+             patch.object(web_server, "_render_artwork_scene") as render_scene:
+            web_server._run_case_extraction_job(receipt["job_id"])
+        payload = self.request("GET", f"/api/case-extractions/{receipt['intake_id']}").json()
+        self.assertEqual(payload["status"], "succeeded")
+        self.assertTrue(payload["artwork_id"])
+        self.assertEqual(render_scene.call_count, 8)
+        artwork = self.request("GET", f"/api/artworks/{payload['artwork_id']}")
+        self.assertEqual(artwork.status_code, 200, artwork.text)
+        self.assertEqual(artwork.json()["source_type"], "case_extraction")
+
+    def test_case_extraction_manual_corners_retries_after_detection_failure(self):
+        source = Image.new("RGB", (600, 1000), "white")
+        buffer = io.BytesIO()
+        source.save(buffer, format="PNG")
+        with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+            response = self.request("POST", "/api/case-extractions", files={"file": ("case.png", buffer.getvalue(), "image/png")})
+        self.assertEqual(response.status_code, 200, response.text)
+        receipt = response.json()
+        with patch.object(web_server, "detect_case_surface", side_effect=ValueError("no surface")):
+            web_server._run_case_extraction_job(receipt["job_id"])
+        failed = self.request("GET", f"/api/case-extractions/{receipt['intake_id']}").json()
+        self.assertEqual(failed["status"], "needs_correction")
+        corners = [[120, 80], [470, 120], [440, 920], [140, 900]]
+        extracted = Image.new("RGBA", (web_server.COMPOSITION_WIDTH, web_server.COMPOSITION_HEIGHT), (1, 2, 3, 255))
+        with patch.object(web_server, "extract_case_print", return_value=extracted), \
+             patch.object(web_server, "_render_artwork_scene"):
+            with patch.object(web_server.GENERATION_EXECUTOR, "submit", return_value=None):
+                retry = self.request("PUT", f"/api/case-extractions/{receipt['intake_id']}/corners", json={"corners": corners})
+            self.assertEqual(retry.status_code, 200, retry.text)
+            web_server._run_case_extraction_job(receipt["job_id"], corners=tuple(map(tuple, corners)))
+        done = self.request("GET", f"/api/case-extractions/{receipt['intake_id']}").json()
+        self.assertEqual(done["status"], "succeeded")
+
     def test_customer_repair_retries_within_budget_then_saves_validated_artwork(self):
         self.request(
             "PUT",

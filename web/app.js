@@ -32,6 +32,8 @@ const state = {
   artworkReview: null,
   artworkReviewRequest: 0,
   artworkReviewScrollAnchor: null,
+  caseExtraction: null,
+  caseExtractionTimer: null,
 };
 const $ = (id) => document.getElementById(id);
 const unsupportedDirectModelMessage = "此模型暂不支持接近 1:2 的直接生图。请选择 Seedream v5 Pro 或 Hy Image 3.5。";
@@ -162,7 +164,7 @@ function setScreen(name) {
   state.selectedScreen = name;
   document.querySelectorAll(".screen").forEach((screen) => screen.classList.toggle("active", screen.id === `screen-${name}`));
   document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.screen === name));
-  const labels = { design: "设计工作台", artworks: "作品列表", exports: "导出列表", models: "模型配置", accounts: "账号管理", delivery: "交付导出", "export-settings": "导出设置" };
+  const labels = { design: "设计工作台", "case-extraction": "手机壳印花提取", artworks: "作品列表", exports: "导出列表", models: "模型配置", accounts: "账号管理", delivery: "交付导出", "export-settings": "导出设置" };
   $("page-crumb").textContent = labels[name] || "设计工作台";
   if (name === "artworks") renderArtworks({ preserveScroll: false });
   if (name === "exports") renderExports({ preserveScroll: false });
@@ -175,6 +177,112 @@ function setScreen(name) {
   state.previousScreen = name;
 }
 
+function caseExtractionSetMessage(message, kind = "") {
+  setMessage("case-extraction-message", message, kind);
+}
+
+function caseExtractionParseCorners(value) {
+  const points = String(value || "").split(";").map((item) => item.trim().split(",").map(Number));
+  if (points.length !== 4 || points.some((point) => point.length !== 2 || point.some((number) => !Number.isFinite(number)))) {
+    throw new Error("请按 x1,y1;x2,y2;x3,y3;x4,y4 填写四角坐标。");
+  }
+  return points;
+}
+
+function renderCaseExtraction(snapshot) {
+  const status = snapshot?.status || "idle";
+  const tag = $("case-extraction-status-tag");
+  const labels = { idle: "等待上传", queued: "排队中", processing: "提取中", running: "提取中", needs_correction: "需要校正", succeeded: "已完成", failed: "失败" };
+  tag.textContent = labels[status] || status;
+  const source = $("case-extraction-source");
+  const sourceUrl = snapshot?.source_url || snapshot?.original_url || "";
+  if (sourceUrl) {
+    const corners = snapshot?.corners || snapshot?.detected_corners || [];
+    const size = snapshot?.source_size || [1000, 1000];
+    const handles = corners.length === 4 ? corners.map((point, index) => (
+      `<button type="button" class="case-extraction-handle" data-case-corner="${index}" aria-label="调整第 ${index + 1} 个角" style="left:${point[0] / size[0] * 100}%;top:${point[1] / size[1] * 100}%"></button>`
+    )).join("") : "";
+    source.innerHTML = `<div class="case-extraction-source-inner"><img class="case-extraction-image" src="${escapeHtml(sourceUrl)}" alt="手机壳原图">${handles}</div>`;
+  }
+  const result = $("case-extraction-result");
+  const resultUrl = snapshot?.result_url || snapshot?.image_url || snapshot?.artwork_image_url || "";
+  if (resultUrl) result.innerHTML = `<img class="case-extraction-image" src="${escapeHtml(resultUrl)}" alt="提取后的平面印花">`;
+  else if (status !== "idle") result.innerHTML = `<span class="canvas-placeholder"><strong>${escapeHtml(snapshot?.message || labels[status] || "处理中")}</strong><span>${snapshot?.progress ? `${snapshot.progress}%` : ""}</span></span>`;
+  const corners = snapshot?.corners || snapshot?.detected_corners || [];
+  if (corners.length === 4) $("case-extraction-corners").value = corners.map((point) => point.join(",")).join(";");
+  const needsCorrection = status === "needs_correction";
+  $("case-extraction-corners-field").classList.toggle("hidden", !needsCorrection);
+  $("retry-case-extraction").classList.toggle("hidden", !needsCorrection);
+  $("open-case-extraction-artwork").classList.toggle("hidden", !snapshot?.artwork_id);
+  if (snapshot?.status === "failed") caseExtractionSetMessage(snapshot.message || "提取失败，原图和处理记录已保留。", "error");
+  else if (snapshot?.status === "succeeded") caseExtractionSetMessage("印花提取完成，作品已创建，可打开预览并导出。", "success");
+  else if (snapshot?.message) caseExtractionSetMessage(snapshot.message);
+}
+
+async function pollCaseExtraction() {
+  const current = state.caseExtraction;
+  if (!current?.intake_id) return;
+  try {
+    const snapshot = await api(`/api/case-extractions/${encodeURIComponent(current.intake_id)}`, { cache: "no-store" });
+    state.caseExtraction = { ...current, ...snapshot };
+    renderCaseExtraction(state.caseExtraction);
+    if (["queued", "processing", "running"].includes(snapshot.status)) return;
+    window.clearInterval(state.caseExtractionTimer);
+    state.caseExtractionTimer = null;
+    if (snapshot.artwork_id) await loadArtworks();
+  } catch (error) {
+    caseExtractionSetMessage(`读取提取进度失败：${error.message}`, "error");
+  }
+}
+
+function startCaseExtractionPolling() {
+  window.clearInterval(state.caseExtractionTimer);
+  state.caseExtractionTimer = window.setInterval(pollCaseExtraction, 1000);
+  pollCaseExtraction();
+}
+
+async function submitCaseExtraction() {
+  const file = $("case-extraction-file").files?.[0];
+  if (!file) {
+    caseExtractionSetMessage("请先选择手机壳照片。", "error");
+    return;
+  }
+  const button = $("start-case-extraction");
+  button.disabled = true;
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  caseExtractionSetMessage("正在上传原图并识别手机壳壳面……");
+  try {
+    const result = await api("/api/case-extractions", { method: "POST", body: formData });
+    state.caseExtraction = { ...result, intake_id: result.intake_id || result.extraction_id };
+    renderCaseExtraction(state.caseExtraction);
+    startCaseExtractionPolling();
+  } catch (error) {
+    caseExtractionSetMessage(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function retryCaseExtraction() {
+  if (!state.caseExtraction?.intake_id) return;
+  let corners;
+  try { corners = caseExtractionParseCorners($("case-extraction-corners").value); }
+  catch (error) { caseExtractionSetMessage(error.message, "error"); return; }
+  const button = $("retry-case-extraction");
+  button.disabled = true;
+  caseExtractionSetMessage("正在按校正后的四角重新提取……");
+  try {
+    const result = await api(`/api/case-extractions/${encodeURIComponent(state.caseExtraction.intake_id)}/corners`, {
+      method: "PUT", body: JSON.stringify({ corners }),
+    });
+    state.caseExtraction = { ...state.caseExtraction, ...result, status: result.status || "processing" };
+    renderCaseExtraction(state.caseExtraction);
+    startCaseExtractionPolling();
+  } catch (error) {
+    caseExtractionSetMessage(error.message, "error");
+  } finally { button.disabled = false; }
+}
 async function effectivePrompt() {
   const pendingOptions = state.referenceImages.find(scheduledReference)?.options;
   const selectedModel = state.profiles.find((profile) => profile.profile_id === $("profile").value);
@@ -2260,7 +2368,34 @@ $("test-connection").addEventListener("click", testConnection);
 $("save-repair-model").addEventListener("click", saveRepairModelFromButton);
 $("test-repair-model").addEventListener("click", testRepairModel);
 $("delete-repair-model").addEventListener("click", deleteRepairModel);
-$("process-customer-image").addEventListener("click", submitCustomerImage);
+$("process-customer-image").addEventListener("click", submitCustomerImage);$("start-case-extraction").addEventListener("click", submitCaseExtraction);
+$("retry-case-extraction").addEventListener("click", retryCaseExtraction);
+$("case-extraction-source").addEventListener("pointerdown", (event) => {
+  const handle = event.target.closest("[data-case-corner]");
+  if (!handle) return;
+  event.preventDefault();
+  state.caseExtractionDragCorner = Number(handle.dataset.caseCorner);
+  handle.setPointerCapture?.(event.pointerId);
+});
+$("case-extraction-source").addEventListener("pointermove", (event) => {
+  const index = state.caseExtractionDragCorner;
+  if (!Number.isInteger(index) || !state.caseExtraction?.corners?.[index]) return;
+  const container = $("case-extraction-source").querySelector(".case-extraction-source-inner");
+  if (!container) return;
+  const rect = container.getBoundingClientRect();
+  const size = state.caseExtraction.source_size || state.caseExtraction.image_size || [1000, 1000];
+  const x = Math.max(0, Math.min(size[0], (event.clientX - rect.left) / rect.width * size[0]));
+  const y = Math.max(0, Math.min(size[1], (event.clientY - rect.top) / rect.height * size[1]));
+  state.caseExtraction.corners[index] = [Math.round(x), Math.round(y)];
+  $("case-extraction-corners").value = state.caseExtraction.corners.map((point) => point.join(",")).join(";");
+  renderCaseExtraction(state.caseExtraction);
+});
+$("case-extraction-source").addEventListener("pointerup", () => { state.caseExtractionDragCorner = null; });
+$("open-case-extraction-artwork").addEventListener("click", async () => {
+  const id = state.caseExtraction?.artwork_id;
+  if (!id) return;
+  await openArtworkReview(id);
+});
 $("choose-reference").addEventListener("click", () => $("reference-file").click());
 $("reference-file").addEventListener("change", (event) => {
   const files = Array.from(event.target.files);

@@ -13,6 +13,8 @@ from workbench_core import (
     _make_background_plate,
     check_direct_artwork_format,
     composite_reference_subject,
+    detect_phone_case_surface,
+    extract_phone_case_print,
     fit_without_cropping,
     prepare_reference_subject,
     segment_customer_subject,
@@ -21,6 +23,39 @@ from workbench_core import (
 
 
 class PrintWorkflowTests(unittest.TestCase):
+    def test_phone_case_print_extracts_manual_perspective_to_full_canvas(self):
+        source = Image.new("RGB", (640, 900), (30, 35, 42))
+        source_pixels = np.asarray(source).copy()
+        polygon = np.asarray([[150, 80], [500, 130], [470, 820], [120, 770]], dtype=np.int32)
+        cv2.fillConvexPoly(source_pixels, polygon, (235, 190, 80))
+        cv2.circle(source_pixels, (190, 165), 25, (20, 20, 20), -1)
+        cv2.circle(source_pixels, (245, 180), 18, (20, 20, 20), -1)
+        source = Image.fromarray(source_pixels, "RGB")
+
+        extracted = extract_phone_case_print(source, polygon.tolist(), output_size=(220, 440))
+
+        self.assertEqual(extracted.size, (220, 440))
+        pixels = np.asarray(extracted)
+        self.assertEqual(pixels.shape, (440, 220, 4))
+        self.assertTrue(np.all(pixels[:, :, 3] == 255))
+        # The camera-hole repair is local to the upper-left face and restores the
+        # surrounding print colour instead of leaving dark hardware in the output.
+        self.assertGreater(float(pixels[65:110, 20:70, :3].mean()), 120)
+
+    def test_phone_case_surface_detection_returns_ordered_largest_quad(self):
+        source = Image.new("RGB", (640, 900), (25, 30, 35))
+        pixels = np.asarray(source).copy()
+        polygon = np.asarray([[145, 70], [505, 120], [475, 830], [115, 770]], dtype=np.int32)
+        cv2.fillConvexPoly(pixels, polygon, (220, 220, 220))
+        cv2.polylines(pixels, [polygon], True, (5, 5, 5), 12)
+        corners, confidence = detect_phone_case_surface(Image.fromarray(pixels, "RGB"))
+        self.assertGreater(confidence, 0.2)
+        self.assertEqual(len(corners), 4)
+        self.assertLess(corners[0][0], corners[1][0])
+        self.assertLess(corners[0][1], corners[3][1])
+        detected_area = cv2.contourArea(np.asarray(corners, dtype=np.float32).reshape(-1, 1, 2))
+        self.assertGreater(detected_area, 640 * 900 * 0.2)
+
     def test_prompt_guidance_is_valid_utf8_chinese(self):
         prompt_constants = (
             core.AUTO_PALETTE_GUIDANCE,

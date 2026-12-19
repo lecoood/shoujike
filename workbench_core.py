@@ -242,6 +242,147 @@ def fit_without_cropping(source: Image.Image, size: tuple[int, int]) -> Image.Im
     return Image.fromarray(extended, "RGBA")
 
 
+def _order_case_corners(points: np.ndarray) -> np.ndarray:
+    """Return quadrilateral points in top-left, top-right, bottom-right, bottom-left order."""
+    points = np.asarray(points, dtype=np.float32).reshape(4, 2)
+    sums = points.sum(axis=1)
+    differences = np.diff(points, axis=1).ravel()
+    ordered = np.empty((4, 2), dtype=np.float32)
+    ordered[0] = points[np.argmin(sums)]
+    ordered[2] = points[np.argmax(sums)]
+    ordered[1] = points[np.argmin(differences)]
+    ordered[3] = points[np.argmax(differences)]
+    return ordered
+
+
+def _quad_geometry(points: np.ndarray) -> tuple[float, float]:
+    ordered = _order_case_corners(points)
+    width = (np.linalg.norm(ordered[1] - ordered[0]) + np.linalg.norm(ordered[2] - ordered[3])) / 2
+    height = (np.linalg.norm(ordered[3] - ordered[0]) + np.linalg.norm(ordered[2] - ordered[1])) / 2
+    area = abs(float(cv2.contourArea(ordered.reshape(-1, 1, 2))))
+    return area, width / max(height, 1.0)
+
+
+def detect_phone_case_surface(image: Image.Image) -> tuple[tuple[tuple[float, float], ...], float]:
+    """Find the largest likely phone-case face and return ordered image-space corners.
+
+    This deliberately reports confidence instead of silently accepting a full-image
+    fallback. The caller can show the four points for manual correction when the
+    photo is angled or the background is visually complex.
+    """
+    source = ImageOps.exif_transpose(image).convert("RGB")
+    pixels = np.asarray(source)
+    gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 45, 135)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    image_area = float(source.width * source.height)
+    candidates: list[tuple[float, np.ndarray, float]] = []
+    for contour in contours:
+        perimeter = cv2.arcLength(contour, True)
+        if perimeter <= 0:
+            continue
+        approximation = cv2.approxPolyDP(contour, perimeter * 0.035, True)
+        if len(approximation) != 4 or not cv2.isContourConvex(approximation):
+            continue
+        area = abs(float(cv2.contourArea(approximation)))
+        if area < image_area * 0.12:
+            continue
+        points = _order_case_corners(approximation.reshape(4, 2))
+        _, aspect = _quad_geometry(points)
+        if not 0.25 <= aspect <= 1.8:
+            continue
+        rectangularity = area / max(float(cv2.contourArea(cv2.convexHull(approximation))), 1.0)
+        score = area * max(0.0, min(1.0, rectangularity))
+        candidates.append((score, points, area / image_area))
+    if not candidates:
+        raise ValueError("无法自动识别手机壳印花区域，请拖动四角校正。")
+    _, points, coverage = max(candidates, key=lambda item: item[0])
+    confidence = max(0.0, min(1.0, coverage * 1.8))
+    return tuple((float(x), float(y)) for x, y in points), confidence
+
+
+def _inset_case_corners(corners: np.ndarray, fraction: float = 0.035) -> np.ndarray:
+    center = corners.mean(axis=0)
+    return center + (corners - center) * (1.0 - fraction)
+
+
+def _camera_hole_repair_mask(image: np.ndarray) -> np.ndarray:
+    """Find dark camera-hole components in the upper-left face area only."""
+    height, width = image.shape[:2]
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    dark = np.zeros((height, width), dtype=np.uint8)
+    dark[: round(height * 0.24), : round(width * 0.42)] = (
+        gray[: round(height * 0.24), : round(width * 0.42)] < 72
+    ).astype(np.uint8) * 255
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    mask = np.zeros((height, width), dtype=np.uint8)
+    for component in range(1, count):
+        x, y, component_width, component_height, area = stats[component]
+        if area < max(40, round(width * height * 0.00015)):
+            continue
+        if component_width > width * 0.22 or component_height > height * 0.12:
+            continue
+        if component_width < 7 or component_height < 7:
+            continue
+        mask[labels == component] = 255
+    if np.any(mask):
+        mask = cv2.dilate(mask, np.ones((11, 11), dtype=np.uint8), iterations=1)
+    return mask
+
+
+def extract_phone_case_print(
+    source: Image.Image,
+    corners: tuple[tuple[float, float], ...] | list[list[float]] | np.ndarray,
+    output_size: tuple[int, int] = (COMPOSITION_WIDTH, COMPOSITION_HEIGHT),
+) -> Image.Image:
+    """Perspective-correct a phone-case face into a full, opaque print canvas."""
+    if len(corners) != 4:
+        raise ValueError("手机壳印花区域需要四个角点。")
+    source = ImageOps.exif_transpose(source).convert("RGB")
+    points = _order_case_corners(np.asarray(corners, dtype=np.float32))
+    area, aspect = _quad_geometry(points)
+    if area < source.width * source.height * 0.08 or not 0.25 <= aspect <= 1.8:
+        raise ValueError("手机壳印花四角无效，请重新调整四角。")
+    points = _inset_case_corners(points)
+    target = np.asarray(
+        [[0, 0], [output_size[0] - 1, 0], [output_size[0] - 1, output_size[1] - 1], [0, output_size[1] - 1]],
+        dtype=np.float32,
+    )
+    transform = cv2.getPerspectiveTransform(points, target)
+    warped = cv2.warpPerspective(np.asarray(source), transform, output_size, flags=cv2.INTER_CUBIC)
+    repair_mask = _camera_hole_repair_mask(warped)
+    if np.any(repair_mask):
+        warped = cv2.inpaint(warped, repair_mask, 17, cv2.INPAINT_TELEA)
+    return Image.fromarray(warped, "RGB").convert("RGBA")
+
+
+def detect_case_surface(
+    image: Image.Image,
+    corners: tuple[tuple[float, float], ...] | list[list[float]] | np.ndarray | None = None,
+) -> tuple[tuple[tuple[float, float], ...], float]:
+    """Compatibility wrapper for the case-extraction task API."""
+    if corners is None:
+        return detect_phone_case_surface(image)
+    points = _order_case_corners(np.asarray(corners, dtype=np.float32))
+    area, aspect = _quad_geometry(points)
+    source = ImageOps.exif_transpose(image).convert("RGB")
+    if area < source.width * source.height * 0.08 or not 0.25 <= aspect <= 1.8:
+        raise ValueError("手机壳印花四角无效，请重新调整四角。")
+    return tuple((float(x), float(y)) for x, y in points), 1.0
+
+
+def extract_case_print(
+    image: Image.Image,
+    corners: tuple[tuple[float, float], ...] | list[list[float]] | np.ndarray,
+    target_size: tuple[int, int] = (COMPOSITION_WIDTH, COMPOSITION_HEIGHT),
+) -> Image.Image:
+    """Compatibility wrapper for the case-extraction task API."""
+    return extract_phone_case_print(image, corners, target_size)
+
+
 def mirror_extend_to_canvas(
     source: Image.Image,
     size: tuple[int, int],

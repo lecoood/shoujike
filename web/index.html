@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f7f5">
   <title>印物工作台 · 天眼阶梯</title>
-  <link rel="stylesheet" href="/static/style.css?v=20261217.3">
+  <link rel="stylesheet" href="/static/style.css?v=20261218.2">
   <script defer src="/static/accounts.js?v=20261214.1"></script>
   <script defer src="/static/reference_queue.js?v=20261216.9"></script>
-  <script defer src="/static/app.js?v=20261218.2"></script>
+  <script defer src="/static/app.js?v=20261218.3"></script>
 </head>
 <body>
   <datalist id="model-service-list"></datalist>
@@ -33,6 +33,7 @@
       <div class="nav-label">工作空间</div>
       <nav class="main-nav" aria-label="主导航">
         <button class="nav-item active" data-screen="design"><span class="nav-icon">◈</span>设计工作台</button>
+        <button class="nav-item" data-screen="case-extraction"><span class="nav-icon">◇</span>手机壳印花提取</button>
         <button class="nav-item" data-screen="artworks"><span class="nav-icon">▦</span>作品列表<span class="nav-count" id="artwork-count">0</span></button>
         <button class="nav-item" data-screen="exports"><span class="nav-icon">⇩</span>导出列表<span class="nav-count" id="export-count">0</span></button>
         <button class="nav-item" data-screen="models"><span class="nav-icon">⚙</span>模型配置</button>
@@ -145,6 +146,33 @@
         </div>
       </section>
 
+      <section class="screen" id="screen-case-extraction">
+        <div class="page-heading">
+          <div><div class="eyebrow">PHONE CASE PRINT EXTRACTION</div><h1>手机壳印花提取</h1><p>上传一张手机壳照片，本地识别壳面并透视校正为平面印花。</p></div>
+          <div class="heading-tags"><span class="tag tag-green">本地处理</span><span class="tag">不调用模型</span></div>
+        </div>
+        <div class="extraction-layout">
+          <section class="panel extraction-upload-panel">
+            <div class="panel-heading"><div><span class="step">01</span><h2>上传手机壳照片</h2></div></div>
+            <div class="field"><label for="case-extraction-file">手机壳成品图</label><input id="case-extraction-file" type="file" accept="image/jpeg,image/png,image/webp,image/tiff,.jpg,.jpeg,.png,.webp,.tif,.tiff"></div>
+            <p class="reference-hint">只处理照片中最大且最清晰的一只手机壳。建议壳面完整、边缘清楚、光线均匀。</p>
+            <button class="button-primary full-button" id="start-case-extraction" type="button">开始提取印花</button>
+            <div class="form-message" id="case-extraction-message" role="status"></div>
+          </section>
+          <section class="panel extraction-correction-panel">
+            <div class="panel-heading"><div><span class="step">02</span><h2>识别与校正</h2></div><span class="tag" id="case-extraction-status-tag">等待上传</span></div>
+            <div class="case-extraction-source" id="case-extraction-source"><span class="canvas-placeholder"><strong>上传后显示原图</strong><span>识别失败时可拖动四角校正</span></span></div>
+            <p class="reference-hint">四角参考线和控制点只用于校正，不会进入成品或导出文件。</p>
+            <div class="field hidden" id="case-extraction-corners-field"><label for="case-extraction-corners">四角坐标</label><input id="case-extraction-corners" placeholder="x1,y1;x2,y2;x3,y3;x4,y4"></div>
+            <button class="button-secondary full-button hidden" id="retry-case-extraction" type="button">按校正后的四角重新提取</button>
+          </section>
+          <section class="panel extraction-result-panel">
+            <div class="panel-heading"><div><span class="step">03</span><h2>提取成品</h2></div></div>
+            <div class="case-extraction-result" id="case-extraction-result"><span class="canvas-placeholder"><strong>提取结果会显示在这里</strong><span>完成后自动创建作品并生成 8 张场景预览</span></span></div>
+            <button class="button-primary full-button hidden" id="open-case-extraction-artwork" type="button">打开作品预览</button>
+          </section>
+        </div>
+      </section>
       <section class="screen" id="screen-models">
         <div class="page-heading"><div><div class="eyebrow">MODEL CONNECTIONS</div><h1>模型配置</h1><p>保存图片模型连接信息，并测试 API 地址与鉴权连通性。</p></div><button class="button-primary" id="add-profile">＋ 添加配置</button></div>
         <div class="model-layout">
